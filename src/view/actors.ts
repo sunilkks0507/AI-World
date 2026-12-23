@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { paint } from './paint.ts';
+import type { BodyId } from '../sim/cast.ts';
 import type { Mover, Person, Robot, Sim } from '../sim/sim.ts';
 
 const SKIN = ['#f2c9a4', '#d9a06f', '#a86c43', '#7b4a2d', '#eab98f', '#5e3a26'];
@@ -7,24 +8,51 @@ const HAIR = ['#1f1a17', '#3b2a1f', '#7a4d2a', '#c9a15a', '#8b8b8b', '#241d2b'];
 const SHIRT = ['#e4572e', '#2e86ab', '#f2b134', '#6a994e', '#bc4b51', '#5b5f97', '#f28482', '#3d9a8b', '#f4f1de', '#8e6c88'];
 const TROUSERS = ['#2f3e52', '#4a4238', '#51606b', '#39424e', '#6b5b4b'];
 
+/** One shape drawn many times. Only the copies added this frame are drawn. */
 class Part {
   readonly mesh: THREE.InstancedMesh;
-  constructor(group: THREE.Group, geo: THREE.BufferGeometry, count: number, color?: string) {
-    this.mesh = new THREE.InstancedMesh(geo, paint(), count);
-    if (color) for (let i = 0; i < count; i++) this.mesh.setColorAt(i, new THREE.Color(color));
+  private n = 0;
+  constructor(group: THREE.Group, geo: THREE.BufferGeometry, max: number) {
+    this.mesh = new THREE.InstancedMesh(geo, paint(), max);
+    this.mesh.setColorAt(0, new THREE.Color());
     this.mesh.frustumCulled = false;
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     group.add(this.mesh);
   }
+  add(matrix: THREE.Matrix4, color: THREE.Color) {
+    this.mesh.setMatrixAt(this.n, matrix);
+    this.mesh.setColorAt(this.n++, color);
+  }
+  /** Send this frame's copies to be drawn, and start again. */
+  flush() {
+    this.mesh.count = this.n;
+    this.mesh.visible = this.n > 0;
+    this.n = 0;
+    this.mesh.instanceMatrix.needsUpdate = this.mesh.instanceColor!.needsUpdate = true;
+  }
 }
 
-const HIDDEN = new THREE.Matrix4().makeScale(0, 0, 0);
+type PersonKit = Record<'torso' | 'head' | 'hair' | 'legs' | 'arms' | 'sign', Part>;
+type RobotKit = Record<'body' | 'head' | 'eye' | 'arms' | 'base' | 'crate', Part>;
+interface Outfit { skin: THREE.Color; hair: THREE.Color; shirt: THREE.Color; trousers: THREE.Color }
+
+const MAX_BOTS = 130;
+/** Beyond this distance from the camera, people and robots use simpler shapes. */
+const NEAR = 42;
+const CLOTHES: Record<BodyId, string> = { asha: '#ff6b35', victor: '#1b1f3b', rao: '#8e3fa3', lin: '#f7fbfb', kabir: '#d99a1e' };
+const PAPER = new THREE.Color('#fff6e0');
+const CRATE = new THREE.Color('#c08a4e');
+const SHADE = new THREE.Color('#0d1420');
+/** Anyone standing still in another place has gone inside. */
+const OUTDOORS = new Set(['square', 'tent', 'park', 'post', 'walking']);
+export const isOutside = (m: Mover) => m.moving || OUTDOORS.has(m.place.id);
 
 /** Draws every resident and robot as a few shared shapes, so a crowd costs only a handful of draw calls. */
 export class Actors {
   readonly group = new THREE.Group();
-  private readonly people: Record<'torso' | 'head' | 'hair' | 'legL' | 'legR' | 'armL' | 'armR' | 'sign', Part>;
-  private readonly bots: Record<'body' | 'head' | 'eye' | 'armL' | 'armR' | 'base' | 'crate', Part>;
+  private readonly people: { near: PersonKit; far: PersonKit };
+  private readonly bots: { near: RobotKit; far: RobotKit };
+  private outfits: Outfit[] = [];
   private readonly root = new THREE.Matrix4();
   private readonly local = new THREE.Matrix4();
   private readonly rot = new THREE.Matrix4();
@@ -33,57 +61,43 @@ export class Actors {
   private readonly pos = new THREE.Vector3();
   private readonly size = new THREE.Vector3(1, 1, 1);
   private readonly angles = new Map<string, number>();
-  private readonly maxBots = 40;
   /** A soft dark disc under everyone, in place of costly real-time shadows. */
-  private readonly shade: THREE.InstancedMesh;
-  private readonly count: number;
+  private readonly shade: Part;
 
   constructor(count: number) {
     const g = this.group;
-    this.count = count;
-    const disc = new THREE.CircleGeometry(0.62, 10).rotateX(-Math.PI / 2);
-    this.shade = new THREE.InstancedMesh(disc, new THREE.MeshBasicMaterial({ color: '#0d1420', transparent: true, opacity: 0.28, depthWrite: false }), count + this.maxBots);
-    this.shade.frustumCulled = false;
-    g.add(this.shade);
+    this.shade = new Part(g, new THREE.CircleGeometry(0.62, 8).rotateX(-Math.PI / 2), count + MAX_BOTS);
+    this.shade.mesh.material = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.28, depthWrite: false });
     const limb = (w: number, h: number, d: number) => new THREE.BoxGeometry(w, h, d).translate(0, -h / 2, 0);
-    this.people = {
-      torso: new Part(g, new THREE.CapsuleGeometry(0.29, 0.42, 2, 8), count),
-      head: new Part(g, new THREE.SphereGeometry(0.25, 8, 6), count),
-      hair: new Part(g, new THREE.SphereGeometry(0.275, 8, 4, 0, Math.PI * 2, 0, Math.PI * 0.52), count),
-      legL: new Part(g, limb(0.2, 0.75, 0.24), count),
-      legR: new Part(g, limb(0.2, 0.75, 0.24), count),
-      armL: new Part(g, limb(0.14, 0.62, 0.16), count),
-      armR: new Part(g, limb(0.14, 0.62, 0.16), count),
-      sign: new Part(g, new THREE.BoxGeometry(0.95, 0.6, 0.06), count, '#fff6e0'),
-    };
-    this.bots = {
-      body: new Part(g, new THREE.CapsuleGeometry(0.42, 0.5, 2, 9), this.maxBots),
-      head: new Part(g, new THREE.BoxGeometry(0.62, 0.46, 0.5), this.maxBots),
-      eye: new Part(g, new THREE.BoxGeometry(0.48, 0.14, 0.06), this.maxBots),
-      armL: new Part(g, limb(0.16, 0.75, 0.18), this.maxBots),
-      armR: new Part(g, limb(0.16, 0.75, 0.18), this.maxBots),
-      base: new Part(g, new THREE.CylinderGeometry(0.4, 0.5, 0.36, 12), this.maxBots),
-      crate: new Part(g, new THREE.BoxGeometry(0.8, 0.6, 0.6), this.maxBots, '#c08a4e'),
-    };
+    const person = (near: boolean): PersonKit => ({
+      torso: new Part(g, near ? new THREE.CapsuleGeometry(0.29, 0.42, 2, 8) : new THREE.CylinderGeometry(0.2, 0.3, 0.9, 5), count),
+      head: new Part(g, near ? new THREE.SphereGeometry(0.25, 8, 6) : new THREE.IcosahedronGeometry(0.27, 0), count),
+      hair: new Part(g, near ? new THREE.SphereGeometry(0.275, 8, 4, 0, Math.PI * 2, 0, Math.PI * 0.52) : new THREE.SphereGeometry(0.3, 6, 2, 0, Math.PI * 2, 0, Math.PI * 0.5), count),
+      legs: new Part(g, limb(0.2, 0.75, 0.24), count * 2),
+      arms: new Part(g, limb(0.14, 0.62, 0.16), count * 2),
+      sign: new Part(g, new THREE.BoxGeometry(0.95, 0.6, 0.06), count),
+    });
+    const robot = (near: boolean): RobotKit => ({
+      body: new Part(g, near ? new THREE.CapsuleGeometry(0.42, 0.5, 2, 9) : new THREE.CylinderGeometry(0.34, 0.44, 1.2, 6), MAX_BOTS),
+      head: new Part(g, new THREE.BoxGeometry(0.62, 0.46, 0.5), MAX_BOTS),
+      eye: new Part(g, new THREE.BoxGeometry(0.48, 0.14, 0.06), MAX_BOTS),
+      arms: new Part(g, limb(0.16, 0.75, 0.18), MAX_BOTS * 2),
+      base: new Part(g, new THREE.CylinderGeometry(0.4, 0.5, 0.36, near ? 12 : 5), MAX_BOTS),
+      crate: new Part(g, new THREE.BoxGeometry(0.8, 0.6, 0.6), MAX_BOTS),
+    });
+    this.people = { near: person(true), far: person(false) };
+    this.bots = { near: robot(true), far: robot(false) };
   }
 
   /** Clothes and hair are fixed for a run. */
   dress(people: readonly Person[]) {
-    const c = new THREE.Color();
-    const p = this.people;
-    for (const { id, character } of people) {
-      const skin = c.set(SKIN[(id * 5) % SKIN.length]!).clone();
-      const shirt = new THREE.Color(character === 'asha' ? '#ff6b35' : character === 'victor' ? '#1b1f3b' : SHIRT[(id * 7) % SHIRT.length]!);
-      p.torso.mesh.setColorAt(id, shirt);
-      p.armL.mesh.setColorAt(id, shirt);
-      p.armR.mesh.setColorAt(id, shirt);
-      p.head.mesh.setColorAt(id, skin);
-      p.hair.mesh.setColorAt(id, c.set(HAIR[(id * 5 + (id >> 2)) % HAIR.length]!));
-      const trousers = c.set(TROUSERS[id % TROUSERS.length]!);
-      p.legL.mesh.setColorAt(id, trousers);
-      p.legR.mesh.setColorAt(id, trousers);
-    }
-    for (const part of Object.values(p)) if (part.mesh.instanceColor) part.mesh.instanceColor.needsUpdate = true;
+    const of = (list: readonly string[], i: number) => new THREE.Color(list[i % list.length]!);
+    this.outfits = people.map(({ id, character }) => ({
+      skin: of(SKIN, id * 5),
+      hair: of(HAIR, id * 5 + (id >> 2)),
+      shirt: character ? new THREE.Color(CLOTHES[character]) : of(SHIRT, id * 7),
+      trousers: of(TROUSERS, id),
+    }));
     this.angles.clear();
   }
 
@@ -113,57 +127,39 @@ export class Actors {
     this.root.compose(this.pos, this.q.setFromAxisAngle(this.up, a), this.size.setScalar(scale));
   }
 
-  private put(part: Part, i: number, x: number, y: number, z: number, rx = 0, rz = 0) {
+  private put(part: Part, color: THREE.Color, x: number, y: number, z: number, rx = 0, rz = 0) {
     this.local.makeTranslation(x, y, z);
     if (rx) this.local.multiply(this.rot.makeRotationX(rx));
     if (rz) this.local.multiply(this.rot.makeRotationZ(rz));
-    part.mesh.setMatrixAt(i, this.local.premultiply(this.root));
+    part.add(this.local.premultiply(this.root), color);
   }
 
-  update(sim: Sim, t: number, dt: number, blend: number) {
-    for (const p of sim.people) this.drawPerson(p, t, dt, blend);
-    for (let i = 0; i < this.maxBots; i++) {
-      const r = sim.robots[i];
-      if (r) this.drawRobot(r, i, t, dt, blend);
-      else {
-        this.shade.setMatrixAt(this.count + i, HIDDEN);
-        for (const part of Object.values(this.bots)) part.mesh.setMatrixAt(i, HIDDEN);
-      }
-    }
-    this.shade.instanceMatrix.needsUpdate = true;
-    for (const part of [...Object.values(this.people), ...Object.values(this.bots)]) {
-      part.mesh.instanceMatrix.needsUpdate = true;
-    }
-    for (const k of ['body', 'head', 'eye', 'armL', 'armR', 'base'] as const) this.bots[k].mesh.instanceColor!.needsUpdate = true;
+  update(sim: Sim, t: number, dt: number, blend: number, eye: THREE.Vector3) {
+    for (const p of sim.people) if (!p.gone && isOutside(p)) this.drawPerson(p, t, dt, blend, eye);
+    for (const r of sim.robots.slice(0, MAX_BOTS)) if (isOutside(r)) this.drawRobot(r, t, dt, blend, eye);
+    this.shade.flush();
+    for (const kit of [this.people.near, this.people.far, this.bots.near, this.bots.far]) for (const part of Object.values(kit)) part.flush();
   }
 
-  private drawPerson(p: Person, t: number, dt: number, blend: number) {
-    const k = this.people;
-    const inside = !p.moving && (p.place.id.startsWith('house') || p.place.id.startsWith('flats') || p.place.id.startsWith('shop')
-      || p.place.id === 'factory' || p.place.id === 'hall' || p.place.id === 'tower');
-    if (p.gone || inside) {
-      this.shade.setMatrixAt(p.id, HIDDEN);
-      for (const part of Object.values(k)) part.mesh.setMatrixAt(p.id, HIDDEN);
-      return;
-    }
+  private drawPerson(p: Person, t: number, dt: number, blend: number, eye: THREE.Vector3) {
     const phase = t * 9 + p.id;
     const swing = p.moving ? Math.sin(phase) * 0.65 : 0;
     const cheer = p.activity === 'protest' && !p.moving;
     const bounce = p.moving ? Math.abs(Math.cos(phase)) * 0.05 : cheer ? Math.max(0, Math.sin(t * 6 + p.id)) * 0.14 : 0;
     const small = p.job === 'none' && !p.displaced && p.id % 3 === 0;
-    this.setRoot(`p${p.id}`, p, blend, dt, small ? 0.92 : 1.22, bounce);
-    this.shade.setMatrixAt(p.id, this.local.makeTranslation(this.pos.x, 0.13, this.pos.z));
+    this.setRoot(`p${p.id}`, p, blend, dt, small ? 0.92 : p.character ? 1.36 : 1.22, bounce);
+    const k = this.pos.distanceTo(eye) < NEAR ? this.people.near : this.people.far;
+    const { skin, hair, shirt, trousers } = this.outfits[p.id]!;
+    this.shade.add(this.local.makeTranslation(this.pos.x, 0.13, this.pos.z), SHADE);
     const sad = p.mood < 38 ? 0.2 : 0;
-    this.put(k.torso, p.id, 0, 1.12, 0, sad);
-    this.put(k.head, p.id, 0, 1.76, sad * 0.6);
-    this.put(k.hair, p.id, 0, 1.79, sad * 0.6 - 0.02);
-    this.put(k.legL, p.id, -0.13, 0.77, 0, swing);
-    this.put(k.legR, p.id, 0.13, 0.77, 0, -swing);
-    this.put(k.armL, p.id, -0.36, 1.42, 0, cheer ? -2.7 + Math.sin(t * 6 + p.id) * 0.25 : -swing * 0.9, -0.1);
-    const signed = cheer && p.id % 2 === 0;
-    this.put(k.armR, p.id, 0.36, 1.42, 0, cheer ? -2.9 : swing * 0.9, 0.1);
-    if (signed) this.put(k.sign, p.id, 0.3, 2.5, 0.2, 0, Math.sin(t * 3 + p.id) * 0.12);
-    else k.sign.mesh.setMatrixAt(p.id, HIDDEN);
+    this.put(k.torso, shirt, 0, 1.12, 0, sad);
+    this.put(k.head, skin, 0, 1.76, sad * 0.6);
+    this.put(k.hair, hair, 0, 1.79, sad * 0.6 - 0.02);
+    this.put(k.legs, trousers, -0.13, 0.77, 0, swing);
+    this.put(k.legs, trousers, 0.13, 0.77, 0, -swing);
+    this.put(k.arms, shirt, -0.36, 1.42, 0, cheer ? -2.7 + Math.sin(t * 6 + p.id) * 0.25 : -swing * 0.9, -0.1);
+    this.put(k.arms, shirt, 0.36, 1.42, 0, cheer ? -2.9 : swing * 0.9, 0.1);
+    if (cheer && p.id % 2 === 0) this.put(k.sign, PAPER, 0.3, 2.5, 0.2, 0, Math.sin(t * 3 + p.id) * 0.12);
   }
 
   private readonly paint = {
@@ -172,26 +168,28 @@ export class Actors {
     enforcer: { shell: new THREE.Color('#2a2e35'), trim: new THREE.Color('#15171b'), eye: new THREE.Color('#ff3b2f'), scale: 1.42 },
   };
 
-  private drawRobot(r: Robot, i: number, t: number, dt: number, blend: number) {
-    const k = this.bots;
+  private drawRobot(r: Robot, t: number, dt: number, blend: number, eye: THREE.Vector3) {
     const look = this.paint[r.kind];
     this.setRoot(`r${r.id}`, r, blend, dt, look.scale, 0);
-    this.shade.setMatrixAt(this.count + i, this.local.makeScale(1.35, 1, 1.35).setPosition(this.pos.x, 0.135, this.pos.z));
+    const k = this.pos.distanceTo(eye) < NEAR ? this.bots.near : this.bots.far;
+    this.shade.add(this.local.makeScale(1.35, 1, 1.35).setPosition(this.pos.x, 0.135, this.pos.z), SHADE);
     const carry = r.carrying && r.kind === 'worker';
     const sway = r.moving ? Math.sin(t * 7 + r.id) * 0.3 : 0;
-    this.put(k.base, i, 0, 0.2, 0);
-    this.put(k.body, i, 0, 0.98, 0);
-    this.put(k.head, i, 0, 1.82, 0);
-    this.put(k.eye, i, 0, 1.85, 0.26);
-    this.put(k.armL, i, -0.52, 1.36, 0, carry ? -1.4 : sway);
-    this.put(k.armR, i, 0.52, 1.36, 0, carry ? -1.4 : -sway);
-    if (carry) this.put(k.crate, i, 0, 1.3, 0.78);
-    else k.crate.mesh.setMatrixAt(i, HIDDEN);
-    k.body.mesh.setColorAt(i, look.shell);
-    k.head.mesh.setColorAt(i, look.shell);
-    k.eye.mesh.setColorAt(i, look.eye);
-    k.armL.mesh.setColorAt(i, look.trim);
-    k.armR.mesh.setColorAt(i, look.trim);
-    k.base.mesh.setColorAt(i, look.trim);
+    this.put(k.base, look.trim, 0, 0.2, 0);
+    this.put(k.body, look.shell, 0, 0.98, 0);
+    this.put(k.head, look.shell, 0, 1.82, 0);
+    this.put(k.eye, look.eye, 0, 1.85, 0.26);
+    this.put(k.arms, look.trim, -0.52, 1.36, 0, carry ? -1.4 : sway);
+    this.put(k.arms, look.trim, 0.52, 1.36, 0, carry ? -1.4 : -sway);
+    if (carry) this.put(k.crate, CRATE, 0, 1.3, 0.78);
+  }
+
+  /** Street guides wear blue and white. Robots that may act alone are black, with a red eye. */
+  setPatrol(friendly: boolean) {
+    const e = this.paint.enforcer;
+    e.shell.set(friendly ? '#eef4f8' : '#2a2e35');
+    e.trim.set(friendly ? '#1f7fc4' : '#15171b');
+    e.eye.set(friendly ? '#5cc8ff' : '#ff3b2f');
+    e.scale = friendly ? 1.15 : 1.42;
   }
 }

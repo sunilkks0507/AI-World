@@ -26,7 +26,7 @@ export const shared = {
 };
 
 /** The part of the ground that receives baked shadows: half sizes in x and z. */
-export const SHADOW_AREA = new THREE.Vector2(80, 64);
+export const SHADOW_AREA = new THREE.Vector2(118, 64);
 
 const placement = /* glsl */ `
 #ifdef PROPS
