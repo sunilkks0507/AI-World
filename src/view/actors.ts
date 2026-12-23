@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { paint } from './paint.ts';
 import type { Mover, Person, Robot, Sim } from '../sim/sim.ts';
 
 const SKIN = ['#f2c9a4', '#d9a06f', '#a86c43', '#7b4a2d', '#eab98f', '#5e3a26'];
@@ -8,9 +9,9 @@ const TROUSERS = ['#2f3e52', '#4a4238', '#51606b', '#39424e', '#6b5b4b'];
 
 class Part {
   readonly mesh: THREE.InstancedMesh;
-  constructor(group: THREE.Group, geo: THREE.BufferGeometry, count: number, mat: THREE.Material = new THREE.MeshStandardMaterial({ roughness: 0.8 })) {
-    this.mesh = new THREE.InstancedMesh(geo, mat, count);
-    this.mesh.castShadow = true;
+  constructor(group: THREE.Group, geo: THREE.BufferGeometry, count: number, color?: string) {
+    this.mesh = new THREE.InstancedMesh(geo, paint(), count);
+    if (color) for (let i = 0; i < count; i++) this.mesh.setColorAt(i, new THREE.Color(color));
     this.mesh.frustumCulled = false;
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     group.add(this.mesh);
@@ -33,29 +34,36 @@ export class Actors {
   private readonly size = new THREE.Vector3(1, 1, 1);
   private readonly angles = new Map<string, number>();
   private readonly maxBots = 40;
+  /** A soft dark disc under everyone, in place of costly real-time shadows. */
+  private readonly shade: THREE.InstancedMesh;
+  private readonly count: number;
 
   constructor(count: number) {
     const g = this.group;
+    this.count = count;
+    const disc = new THREE.CircleGeometry(0.62, 10).rotateX(-Math.PI / 2);
+    this.shade = new THREE.InstancedMesh(disc, new THREE.MeshBasicMaterial({ color: '#0d1420', transparent: true, opacity: 0.28, depthWrite: false }), count + this.maxBots);
+    this.shade.frustumCulled = false;
+    g.add(this.shade);
     const limb = (w: number, h: number, d: number) => new THREE.BoxGeometry(w, h, d).translate(0, -h / 2, 0);
     this.people = {
-      torso: new Part(g, new THREE.CapsuleGeometry(0.29, 0.42, 4, 10), count),
-      head: new Part(g, new THREE.SphereGeometry(0.25, 12, 10), count),
-      hair: new Part(g, new THREE.SphereGeometry(0.275, 12, 7, 0, Math.PI * 2, 0, Math.PI * 0.52), count),
+      torso: new Part(g, new THREE.CapsuleGeometry(0.29, 0.42, 2, 8), count),
+      head: new Part(g, new THREE.SphereGeometry(0.25, 8, 6), count),
+      hair: new Part(g, new THREE.SphereGeometry(0.275, 8, 4, 0, Math.PI * 2, 0, Math.PI * 0.52), count),
       legL: new Part(g, limb(0.2, 0.75, 0.24), count),
       legR: new Part(g, limb(0.2, 0.75, 0.24), count),
       armL: new Part(g, limb(0.14, 0.62, 0.16), count),
       armR: new Part(g, limb(0.14, 0.62, 0.16), count),
-      sign: new Part(g, new THREE.BoxGeometry(0.95, 0.6, 0.06), count, new THREE.MeshStandardMaterial({ color: '#fff6e0' })),
+      sign: new Part(g, new THREE.BoxGeometry(0.95, 0.6, 0.06), count, '#fff6e0'),
     };
-    const metal = () => new THREE.MeshStandardMaterial({ roughness: 0.4, metalness: 0.25 });
     this.bots = {
-      body: new Part(g, new THREE.CapsuleGeometry(0.42, 0.5, 5, 12), this.maxBots, metal()),
-      head: new Part(g, new THREE.BoxGeometry(0.62, 0.46, 0.5), this.maxBots, metal()),
-      eye: new Part(g, new THREE.BoxGeometry(0.48, 0.14, 0.06), this.maxBots, new THREE.MeshBasicMaterial()),
-      armL: new Part(g, limb(0.16, 0.75, 0.18), this.maxBots, metal()),
-      armR: new Part(g, limb(0.16, 0.75, 0.18), this.maxBots, metal()),
-      base: new Part(g, new THREE.CylinderGeometry(0.4, 0.5, 0.36, 12), this.maxBots, metal()),
-      crate: new Part(g, new THREE.BoxGeometry(0.8, 0.6, 0.6), this.maxBots, new THREE.MeshStandardMaterial({ color: '#c08a4e' })),
+      body: new Part(g, new THREE.CapsuleGeometry(0.42, 0.5, 2, 9), this.maxBots),
+      head: new Part(g, new THREE.BoxGeometry(0.62, 0.46, 0.5), this.maxBots),
+      eye: new Part(g, new THREE.BoxGeometry(0.48, 0.14, 0.06), this.maxBots),
+      armL: new Part(g, limb(0.16, 0.75, 0.18), this.maxBots),
+      armR: new Part(g, limb(0.16, 0.75, 0.18), this.maxBots),
+      base: new Part(g, new THREE.CylinderGeometry(0.4, 0.5, 0.36, 12), this.maxBots),
+      crate: new Part(g, new THREE.BoxGeometry(0.8, 0.6, 0.6), this.maxBots, '#c08a4e'),
     };
   }
 
@@ -117,8 +125,12 @@ export class Actors {
     for (let i = 0; i < this.maxBots; i++) {
       const r = sim.robots[i];
       if (r) this.drawRobot(r, i, t, dt, blend);
-      else for (const part of Object.values(this.bots)) part.mesh.setMatrixAt(i, HIDDEN);
+      else {
+        this.shade.setMatrixAt(this.count + i, HIDDEN);
+        for (const part of Object.values(this.bots)) part.mesh.setMatrixAt(i, HIDDEN);
+      }
     }
+    this.shade.instanceMatrix.needsUpdate = true;
     for (const part of [...Object.values(this.people), ...Object.values(this.bots)]) {
       part.mesh.instanceMatrix.needsUpdate = true;
     }
@@ -130,6 +142,7 @@ export class Actors {
     const inside = !p.moving && (p.place.id.startsWith('house') || p.place.id.startsWith('flats') || p.place.id.startsWith('shop')
       || p.place.id === 'factory' || p.place.id === 'hall' || p.place.id === 'tower');
     if (p.gone || inside) {
+      this.shade.setMatrixAt(p.id, HIDDEN);
       for (const part of Object.values(k)) part.mesh.setMatrixAt(p.id, HIDDEN);
       return;
     }
@@ -139,6 +152,7 @@ export class Actors {
     const bounce = p.moving ? Math.abs(Math.cos(phase)) * 0.05 : cheer ? Math.max(0, Math.sin(t * 6 + p.id)) * 0.14 : 0;
     const small = p.job === 'none' && !p.displaced && p.id % 3 === 0;
     this.setRoot(`p${p.id}`, p, blend, dt, small ? 0.92 : 1.22, bounce);
+    this.shade.setMatrixAt(p.id, this.local.makeTranslation(this.pos.x, 0.13, this.pos.z));
     const sad = p.mood < 38 ? 0.2 : 0;
     this.put(k.torso, p.id, 0, 1.12, 0, sad);
     this.put(k.head, p.id, 0, 1.76, sad * 0.6);
@@ -162,6 +176,7 @@ export class Actors {
     const k = this.bots;
     const look = this.paint[r.kind];
     this.setRoot(`r${r.id}`, r, blend, dt, look.scale, 0);
+    this.shade.setMatrixAt(this.count + i, this.local.makeScale(1.35, 1, 1.35).setPosition(this.pos.x, 0.135, this.pos.z));
     const carry = r.carrying && r.kind === 'worker';
     const sway = r.moving ? Math.sin(t * 7 + r.id) * 0.3 : 0;
     this.put(k.base, i, 0, 0.2, 0);

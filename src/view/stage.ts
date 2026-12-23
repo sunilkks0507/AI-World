@@ -3,9 +3,23 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Mover, Sim } from '../sim/sim.ts';
 import { City } from './city.ts';
 import { Actors } from './actors.ts';
+import { shared } from './paint.ts';
 import { hopeOf, mixTones, smooth, toColors } from './look.ts';
 
 export type Picked = { type: 'person' | 'robot'; id: number };
+
+/** Share of full resolution at each step down. */
+const RATIOS = [1, 0.8, 0.65, 0.5];
+
+/** True when the browser has no graphics chip to use and draws with the main processor instead. */
+function drawsInSoftware(): boolean {
+  const gl = document.createElement('canvas').getContext('webgl2');
+  if (!gl) return false;
+  const info = gl.getExtension('WEBGL_debug_renderer_info');
+  const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return /swiftshader|llvmpipe|softpipe|basic render|software|warp/i.test(name);
+}
 
 /** Camera, light, sky and the frame loop's drawing half. It only reads the simulation. */
 export class Stage {
@@ -17,8 +31,6 @@ export class Stage {
   follow: Picked | null = null;
   private readonly canvas: HTMLCanvasElement;
   private readonly scene = new THREE.Scene();
-  private readonly sun = new THREE.DirectionalLight('#fff', 3);
-  private readonly sky = new THREE.HemisphereLight('#fff', '#888', 1.2);
   private readonly dome: THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial>;
   private readonly tones = {
     top: toColors(['#5d6064', '#6fa9d6', '#4fb0f0']),
@@ -34,33 +46,31 @@ export class Stage {
 
   constructor(canvas: HTMLCanvasElement, population: number) {
     this.canvas = canvas;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    const software = drawsInSoftware();
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: !software });
+    this.renderer.toneMapping = THREE.NoToneMapping;
+    this.level = software ? 1 : 0;
     this.actors = new Actors(population);
-    this.scene.fog = new THREE.Fog('#fff', 90, 260);
 
+    // The sky's blend is worked out per corner too, so it costs almost nothing to fill.
     this.dome = new THREE.Mesh(
-      new THREE.SphereGeometry(500, 24, 12),
+      new THREE.SphereGeometry(500, 16, 28),
       new THREE.ShaderMaterial({
         side: THREE.BackSide,
         depthWrite: false,
-        fog: false,
         uniforms: { top: { value: new THREE.Color() }, low: { value: new THREE.Color() } },
-        vertexShader: 'varying float h; void main(){ h = normalize(position).y; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
-        fragmentShader: 'uniform vec3 top; uniform vec3 low; varying float h; void main(){ gl_FragColor = vec4(mix(low, top, smoothstep(0.0, 0.42, h)), 1.0);\n#include <colorspace_fragment>\n}',
+        vertexShader: `uniform vec3 top, low; varying vec3 c;
+          void main() {
+            vec3 k = mix(low, top, smoothstep(0.0, 0.42, normalize(position).y)) * 0.82;
+            k = clamp((k * (2.51 * k + 0.03)) / (k * (2.43 * k + 0.59) + 0.14), 0.0, 1.0);
+            c = pow(k, vec3(1.0 / 2.2));
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }`,
+        fragmentShader: 'varying vec3 c; void main() { gl_FragColor = vec4(c, 1.0); }',
       }),
     );
-
-    this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
-    const s = this.sun.shadow.camera;
-    s.left = -75; s.right = 75; s.top = 62; s.bottom = -62; s.near = 10; s.far = 230;
-    this.sun.shadow.bias = -0.0005;
-    this.sun.shadow.normalBias = 0.06;
-    this.scene.add(this.dome, this.sun, this.sun.target, this.sky, this.city.group, this.actors.group);
+    this.dome.renderOrder = 1; // after the city, so hidden sky is never filled
+    this.scene.add(this.dome, this.city.group, this.actors.group);
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
@@ -73,6 +83,9 @@ export class Stage {
     this.resize();
   }
 
+  level: number;
+  private readonly watch = { last: 0, time: 0, frames: 0, slow: 0, skip: 30 };
+
   /** True once the viewer has moved the camera; until then it drifts slowly. */
   touched = false;
 
@@ -84,9 +97,30 @@ export class Stage {
     this.camera.position.set(17 * far, 41 * far, 76 * far);
   }
 
+  /** Drop the drawing resolution one step if this computer can't keep up. It never flickers back up. */
+  private watchSpeed(now: number) {
+    const w = this.watch;
+    const gap = now - w.last;
+    w.last = now;
+    // Ignore start-up, and pauses from a hidden tab.
+    if (gap > 3000 || w.skip > 0) { w.skip = gap > 3000 ? 20 : w.skip - 1; w.time = w.frames = 0; return; }
+    w.time += gap;
+    w.frames++;
+    if (w.time < 1500) return;
+    const slow = w.frames / (w.time / 1000) < 27;
+    w.slow = slow ? w.slow + 1 : 0;
+    w.time = w.frames = 0;
+    if (w.slow >= 2 && this.level < RATIOS.length - 1) {
+      w.slow = 0;
+      this.level++;
+      this.resize();
+    }
+  }
+
   private resize() {
     const w = this.canvas.clientWidth || 1;
     const h = this.canvas.clientHeight || 1;
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5) * RATIOS[this.level]!);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
@@ -132,16 +166,12 @@ export class Stage {
     const { top, low } = this.dome.material.uniforms as { top: { value: THREE.Color }; low: { value: THREE.Color } };
     mixTones(top.value, this.tones.top, this.hope).multiplyScalar(1 - this.evening * 0.3);
     mixTones(low.value, this.tones.low, this.hope).lerp(this.dusk, this.evening * 0.45);
-    const fog = this.scene.fog as THREE.Fog;
-    fog.color.copy(low.value);
-    fog.near = 40 + this.hope * 90;
-    fog.far = 150 + this.hope * 190;
-    mixTones(this.sun.color, this.tones.sun, this.hope).lerp(this.dusk, this.evening * 0.55);
-    this.sun.intensity = (1.5 + this.hope * 2) * (1 - this.evening * 0.35);
-    this.sun.position.set(-34 - this.evening * 26, 72 - this.evening * 26, 46);
-    this.sky.color.copy(top.value).lerp(low.value, 0.5);
-    this.sky.groundColor.set('#8d8a72');
-    this.sky.intensity = 2.3 - this.hope * 0.2;
+    shared.fogColor.value.copy(low.value);
+    shared.fogRange.value.set(62 + this.hope * 68, 200 + this.hope * 140);
+    mixTones(shared.sunColor.value, this.tones.sun, this.hope).lerp(this.dusk, this.evening * 0.5);
+    shared.sunColor.value.multiplyScalar((0.62 + this.hope * 0.62) * (1 - this.evening * 0.4));
+    shared.skyColor.value.copy(top.value).lerp(low.value, 0.55).multiplyScalar(0.92 - this.hope * 0.12);
+    shared.earthColor.value.set('#8d8a72').multiplyScalar(0.55);
 
     this.tents.clear();
     for (const p of sim.people) if (p.tent !== null && !p.gone) this.tents.add(p.tent);
@@ -166,6 +196,8 @@ export class Stage {
     this.controls.target.y = Math.max(0, Math.min(14, this.controls.target.y));
     this.controls.update();
     this.dome.position.copy(this.camera.position);
+    this.city.updateShade(this.renderer, performance.now() / 1000, this.hope);
     this.renderer.render(this.scene, this.camera);
+    this.watchSpeed(performance.now());
   }
 }

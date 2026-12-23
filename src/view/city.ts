@@ -4,31 +4,39 @@ import { HOME_BACK_Z, HOME_FRONT_Z, HOME_X, SHOP_X, SQUARE } from '../sim/layout
 import type { Mover } from '../sim/sim.ts';
 import type { OptionIndex } from '../sim/decisions.ts';
 import { mixTones, smooth, toColors, type Tones } from './look.ts';
+import { GLOWING, MAX_PROPS, MAX_TONES, OWN_COLOR, paint, shadowPaint, shared, tag } from './paint.ts';
 import { createRng } from '../sim/rng.ts';
 
-type Mat = THREE.MeshStandardMaterial;
+/** Only describes a colour. Everything is drawn with the shared shader in paint.ts. */
+type Mat = THREE.MeshBasicMaterial;
+
+const SHADE_CAMERA = new THREE.Camera();
 
 /** Builds the district out of simple shapes and changes its look as hope rises or falls. */
 export class City {
   readonly group = new THREE.Group();
-  private readonly tinted: { mat: Mat; tones: [THREE.Color, THREE.Color, THREE.Color]; glow?: boolean }[] = [];
-  private readonly batches = new Map<Mat, THREE.BufferGeometry[]>();
+  private readonly tinted: { tones: [THREE.Color, THREE.Color, THREE.Color]; glow: boolean }[] = [];
+  /** Shapes waiting to be merged: the flat ground, and everything standing on it. */
+  private readonly flat: THREE.BufferGeometry[] = [];
+  private readonly solidShapes: THREE.BufferGeometry[] = [];
   /** Objects that grow in or shrink away as hope moves from `from` to `to`. */
-  private readonly props: { obj: THREE.Object3D; from: number; to: number }[] = [];
-  private readonly plots: THREE.Group[] = [];
+  private readonly props: { slot: number; from: number; to: number }[] = [];
+  private readonly plots: number[] = [];
+  private slots = 0;
   private readonly plotSize = [0, 0, 0];
-  private readonly tents: THREE.Object3D[] = [];
+  private tents!: THREE.InstancedMesh;
   private readonly tentSize: number[] = [];
-  private readonly cars: { obj: THREE.Object3D; axis: 'x' | 'z'; lane: number; speed: number; now: number; pos: number }[] = [];
+  private carMesh!: THREE.InstancedMesh;
+  private readonly cars: { axis: 'x' | 'z'; lane: number; speed: number; now: number; pos: number }[] = [];
   private readonly smoke: THREE.InstancedMesh;
-  private readonly drones: THREE.Group[] = [];
+  private drones!: THREE.InstancedMesh;
   private droneSize = 0;
-  private trees!: { crown: THREE.InstancedMesh; spots: { x: number; z: number; s: number; r: number }[] };
+  private trees!: { crown: THREE.InstancedMesh; trunk: THREE.InstancedMesh; spots: { x: number; z: number; s: number; r: number }[] };
   private readonly crownTones = toColors(['#7d6a45', '#5f9150', '#47ad55']);
   private treeHope = -1;
   private readonly screen: { ctx: CanvasRenderingContext2D; tex: THREE.CanvasTexture; text: string };
-  private water!: THREE.Mesh;
-  private lampMat!: Mat;
+  private lampTone = 0;
+  private readonly shade: { scene: THREE.Scene; target: THREE.WebGLRenderTarget; hope: number; size: number; at: number };
 
   constructor() {
     const m = this.mats();
@@ -46,25 +54,56 @@ export class City {
     this.buildTents();
     this.buildCars();
     this.buildDrones();
-    this.smoke = new THREE.InstancedMesh(
-      new THREE.IcosahedronGeometry(1, 1),
-      new THREE.MeshStandardMaterial({ color: '#6d6a66', transparent: true, opacity: 0.42, depthWrite: false, roughness: 1 }),
-      28,
-    );
+    this.smoke = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1), paint({ opacity: 0.4 }), 28);
+    for (let i = 0; i < 28; i++) this.smoke.setColorAt(i, new THREE.Color('#6d6a66'));
     this.smoke.frustumCulled = false;
     this.group.add(this.smoke);
-    for (const [mat, geos] of this.batches) {
-      const mesh = new THREE.Mesh(mergeGeometries(geos), mat);
-      mesh.castShadow = mesh.receiveShadow = true;
-      this.group.add(mesh);
-    }
+
+    if (this.slots > MAX_PROPS || this.tinted.length > MAX_TONES) throw new Error('Too many props or tones for the shader');
+    const ground = new THREE.Mesh(mergeGeometries(this.flat), paint({ tones: true, ground: true, colors: true }));
+    const standing = new THREE.Mesh(mergeGeometries(this.solidShapes), paint({ tones: true, props: true, colors: true }));
+    ground.frustumCulled = standing.frustumCulled = false;
+    this.group.add(standing, ground);
+    this.shade = this.buildShade(standing.geometry);
+  }
+
+  /** Shadows are drawn once into a picture of the ground, and again only when the city changes. */
+  private buildShade(standing: THREE.BufferGeometry) {
+    const scene = new THREE.Scene();
+    const plain = shadowPaint();
+    const twin = (m: THREE.InstancedMesh) => {
+      const t = new THREE.InstancedMesh(m.geometry, plain, m.count);
+      t.instanceMatrix = m.instanceMatrix;
+      return t;
+    };
+    scene.add(new THREE.Mesh(standing, shadowPaint(true)), twin(this.trees.crown), twin(this.trees.trunk), twin(this.tents));
+    for (const o of scene.children) o.frustumCulled = false;
+    const target = new THREE.WebGLRenderTarget(1280, 1024, { samples: 4, depthBuffer: false });
+    shared.shadowMap.value = target.texture;
+    return { scene, target, hope: -1, size: -1, at: 0 };
+  }
+
+  /** Redraw the shadow picture if enough has changed. Returns quickly when nothing has. */
+  updateShade(renderer: THREE.WebGLRenderer, now: number, hope: number) {
+    const s = this.shade;
+    const size = [...this.plotSize, ...this.tentSize].reduce((a, b) => a + b, 0);
+    if (now - s.at < 0.6 && s.at > 0) return;
+    if (Math.abs(hope - s.hope) < 0.015 && Math.abs(size - s.size) < 0.04) return;
+    Object.assign(s, { hope, size, at: now });
+    renderer.setRenderTarget(s.target);
+    renderer.setClearColor(0x000000, 1);
+    renderer.clear();
+    renderer.render(s.scene, SHADE_CAMERA);
+    renderer.setRenderTarget(null);
   }
 
   // ---------- materials ----------
 
-  private tone(tones: Tones, opts: THREE.MeshStandardMaterialParameters = {}, glow = false): Mat {
-    const mat = new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0, ...opts });
-    this.tinted.push({ mat, tones: toColors(tones), glow });
+  /** A colour that shifts with hope. `glow` marks windows that light up in the evening. */
+  private tone(tones: Tones, glow = false): Mat {
+    const mat = new THREE.MeshBasicMaterial();
+    mat.userData.tone = this.tinted.length;
+    this.tinted.push({ tones: toColors(tones), glow });
     return mat;
   }
 
@@ -83,11 +122,11 @@ export class City {
       flat: this.tone(['#4d4c4a', '#7c8086', '#8f979c']),
       trim: this.tone(['#58534d', '#f1ede2', '#ffffff']),
       wood: this.tone(['#54483c', '#8d6b49', '#a97f50']),
-      metal: this.tone(['#4a4c4f', '#8b9299', '#a3adb5'], { metalness: 0.35, roughness: 0.5 }),
+      metal: this.tone(['#4a4c4f', '#8b9299', '#a3adb5']),
       factory: this.tone(['#56555a', '#8f9aa5', '#b4c3cb']),
       stripe: this.tone(['#8a6a2c', '#e2a33a', '#ffbf47']),
-      glass: this.tone(['#2c3136', '#567d92', '#7fc1d6'], { roughness: 0.25, metalness: 0.2 }),
-      window: this.tone(['#22252a', '#6b8fa1', '#ffe3a1'], { roughness: 0.3 }, true),
+      glass: this.tone(['#2c3136', '#567d92', '#7fc1d6']),
+      window: this.tone(['#22252a', '#6b8fa1', '#ffe3a1'], true),
       awningA: this.tone(['#5b4b46', '#c8553d', '#ef5b3f']),
       awningB: this.tone(['#4b5350', '#3f8f83', '#2fb39c']),
       awningC: this.tone(['#5c5644', '#d9a441', '#ffc145']),
@@ -97,19 +136,29 @@ export class City {
 
   // ---------- helpers ----------
 
-  private add(geo: THREE.BufferGeometry, mat: Mat, x: number, y: number, z: number, ry = 0, rx = 0) {
-    const g = geo.index ? geo.toNonIndexed() : geo;
-    if (rx) g.rotateX(rx);
-    if (ry) g.rotateY(ry);
-    g.translate(x, y, z);
-    const list = this.batches.get(mat);
-    if (list) list.push(g);
-    else this.batches.set(mat, [g]);
+  private add(geo: THREE.BufferGeometry, mat: Mat, x: number, y: number, z: number, ry = 0, rx = 0, flat = false) {
+    if (rx) geo.rotateX(rx);
+    if (ry) geo.rotateY(ry);
+    geo.translate(x, y, z);
+    (flat ? this.flat : this.solidShapes).push(this.tagged(geo, mat));
+  }
+
+  private tagged(geo: THREE.BufferGeometry, mat: Mat, grow = -1, base = 0) {
+    const tone = (mat.userData.tone as number | undefined) ?? OWN_COLOR;
+    return tag(geo, mat.color, tone, grow, base);
   }
 
   /** A box standing on height `y`. */
   private box(mat: Mat, w: number, h: number, d: number, x: number, y: number, z: number, ry = 0) {
-    this.add(new THREE.BoxGeometry(w, h, d), mat, x, y + h / 2, z, ry);
+    // Long pieces are split up, because light and fog are worked out per corner.
+    const cut = (n: number) => Math.max(1, Math.ceil(n / 13));
+    this.add(new THREE.BoxGeometry(w, h, d, cut(w), 1, cut(d)), mat, x, y + h / 2, z, ry);
+  }
+
+  /** Ground, roads and paving: only the top face, which receives the baked shadows. */
+  private slab(mat: Mat, w: number, h: number, d: number, x: number, y: number, z: number) {
+    const cut = (n: number) => Math.max(1, Math.ceil(n / 9));
+    this.add(new THREE.PlaneGeometry(w, d, cut(w), cut(d)).rotateX(-Math.PI / 2), mat, x, y + h, z, 0, 0, true);
   }
 
   private gable(mat: Mat, w: number, h: number, d: number, x: number, y: number, z: number) {
@@ -119,43 +168,68 @@ export class City {
     this.add(g, mat, x - w / 2, y, z);
   }
 
-  private solid(color: string, extra: THREE.MeshStandardMaterialParameters = {}) {
-    return new THREE.MeshStandardMaterial({ color, roughness: 0.8, ...extra });
+  private solid(color: string): Mat {
+    return new THREE.MeshBasicMaterial({ color });
+  }
+
+  /** A light that ignores shade and evening. */
+  private lit(color: string): Mat {
+    const mat = this.solid(color);
+    mat.userData.tone = GLOWING;
+    return mat;
   }
 
   private mesh(geo: THREE.BufferGeometry, mat: THREE.Material, x = 0, y = 0, z = 0) {
     const m = new THREE.Mesh(geo, mat);
     m.position.set(x, y, z);
-    m.castShadow = m.receiveShadow = true;
     return m;
   }
 
+  /** Merge a small group of shapes into the city, and give it a slot that can grow in and out. */
+  private slot(obj: THREE.Object3D): number {
+    const slot = this.slots++;
+    obj.updateMatrixWorld(true);
+    obj.traverse((o) => {
+      if (o instanceof THREE.Mesh) this.solidShapes.push(this.tagged(o.geometry.clone().applyMatrix4(o.matrixWorld), o.material as Mat, slot, obj.position.y));
+    });
+    return slot;
+  }
+
+  /** Merge a group into one shape that can be drawn many times. */
+  private stamp(obj: THREE.Object3D): THREE.BufferGeometry {
+    const parts: THREE.BufferGeometry[] = [];
+    obj.updateMatrixWorld(true);
+    obj.traverse((o) => {
+      if (o instanceof THREE.Mesh) parts.push(this.tagged(o.geometry.clone().applyMatrix4(o.matrixWorld), o.material as Mat));
+    });
+    return mergeGeometries(parts);
+  }
+
   private prop(obj: THREE.Object3D, from: number, to: number) {
-    this.group.add(obj);
-    this.props.push({ obj, from, to });
+    this.props.push({ slot: this.slot(obj), from, to });
   }
 
   // ---------- places ----------
 
   private ground(m: ReturnType<City['mats']>) {
-    this.box(m.grass, 260, 1, 220, 0, -1.06, 0);
-    this.box(m.road, 260, 0.04, 8, 0, -0.03, 0);
-    this.box(m.road, 8, 0.04, 220, 0, -0.03, 0);
+    this.slab(m.grass, 260, 1, 220, 0, -1.06, 0);
+    this.slab(m.road, 260, 0.04, 8, 0, -0.03, 0);
+    this.slab(m.road, 8, 0.04, 220, 0, -0.03, 0);
     for (const sx of [-1, 1]) {
       for (const sz of [-1, 1]) {
-        this.box(m.pave, 126, 0.12, 3, sx * 67, -0.02, sz * 5.6);
-        this.box(m.pave, 3, 0.12, 103, sx * 5.6, -0.02, sz * 58.6);
+        this.slab(m.pave, 126, 0.12, 3, sx * 67, -0.02, sz * 5.6);
+        this.slab(m.pave, 3, 0.12, 103, sx * 5.6, -0.02, sz * 58.6);
       }
     }
     for (let i = -12; i <= 12; i++) {
       if (i === 0) continue;
-      this.box(m.line, 3, 0.02, 0.25, i * 10, 0.01, 0);
-      this.box(m.line, 0.25, 0.02, 3, 0, 0.01, i * 9);
+      this.slab(m.line, 3, 0.02, 0.25, i * 10, 0.01, 0);
+      this.slab(m.line, 0.25, 0.02, 3, 0, 0.01, i * 9);
     }
     for (const s of [-1, 1]) {
       for (let k = -3; k <= 3; k++) {
-        this.box(m.line, 1.8, 0.02, 0.6, s * 6.5, 0.012, k * 1.1);
-        this.box(m.line, 0.6, 0.02, 1.8, k * 1.1, 0.012, s * 5.4);
+        this.slab(m.line, 1.8, 0.02, 0.6, s * 6.5, 0.012, k * 1.1);
+        this.slab(m.line, 0.6, 0.02, 1.8, k * 1.1, 0.012, s * 5.4);
       }
     }
   }
@@ -165,7 +239,7 @@ export class City {
     HOME_X.forEach((x, i) => {
       const wall = walls[i % 4]!;
       const z = HOME_FRONT_Z;
-      this.box(m.pave, 1.6, 0.1, 6, x, 0, -9);
+      this.slab(m.pave, 1.6, 0.1, 6, x, 0, -9);
       this.box(wall, 7.4, 4.6, 7, x, 0, z - 0.6);
       this.gable(m.roof, 8.4, 3, 8.2, x, 4.6, z - 0.6);
       this.box(m.wood, 1.3, 2.3, 0.2, x, 0, z + 3);
@@ -192,7 +266,7 @@ export class City {
       // Solar panels and roof gardens appear when things go well.
       const roof = new THREE.Group();
       for (let k = 0; k < 3; k++) {
-        const panel = this.mesh(new THREE.BoxGeometry(2, 0.1, 2.4), this.solid('#26456f', { metalness: 0.4, roughness: 0.3 }), -2 + k * 2.3, 0.6, 2);
+        const panel = this.mesh(new THREE.BoxGeometry(2, 0.1, 2.4), this.solid('#26456f'), -2 + k * 2.3, 0.6, 2);
         panel.rotation.x = 0.35;
         roof.add(panel);
       }
@@ -254,7 +328,7 @@ export class City {
       this.prop(cafe, 0.55, 0.78);
 
       const shutter = new THREE.Group();
-      shutter.add(this.mesh(new THREE.BoxGeometry(7.6, 2.6, 0.12), this.solid('#5a5753', { metalness: 0.3 }), 0, 1.4, 0));
+      shutter.add(this.mesh(new THREE.BoxGeometry(7.6, 2.6, 0.12), this.solid('#5a5753'), 0, 1.4, 0));
       for (let k = 0; k < 5; k++) shutter.add(this.mesh(new THREE.BoxGeometry(7.6, 0.06, 0.16), this.solid('#3d3b39'), 0, 0.5 + k * 0.5, 0.02));
       shutter.position.set(x, 0, 10.25);
       if (i !== 1) this.prop(shutter, 0.42 - i * 0.05, 0.14);
@@ -272,7 +346,7 @@ export class City {
   }
 
   private factory(m: ReturnType<City['mats']>) {
-    this.box(m.pave, 34, 0.08, 8, 25, 0, -10.5);
+    this.slab(m.pave, 34, 0.08, 8, 25, 0, -10.5);
     this.box(m.factory, 32, 8, 16, 25, 0, -23);
     for (let k = 0; k < 4; k++) {
       const s = new THREE.Shape([new THREE.Vector2(0, 0), new THREE.Vector2(8, 0), new THREE.Vector2(8, 3)]);
@@ -291,7 +365,7 @@ export class City {
 
     // Fence and checkpoint around the gate when the city turns grim.
     const fence = new THREE.Group();
-    const post = this.solid('#3b3e42', { metalness: 0.4 });
+    const post = this.solid('#3b3e42');
     for (let k = 0; k <= 16; k++) {
       const x = 8 + k * 2.1;
       if (Math.abs(x - 18) < 2.4) continue;
@@ -303,15 +377,14 @@ export class City {
 
   private square(m: ReturnType<City['mats']>) {
     const [cx, cz] = SQUARE;
-    this.add(new THREE.CylinderGeometry(15.5, 15.5, 0.12, 40), m.plaza, cx, 0.04, cz);
-    this.box(m.plaza, 5, 0.11, 8, 12, 0, 9.4);
+    this.add(new THREE.RingGeometry(0, 15.5, 40, 3).rotateX(-Math.PI / 2), m.plaza, cx, 0.1, cz, 0, 0, true);
+    this.slab(m.plaza, 5, 0.11, 8, 12, 0, 9.4);
     this.add(new THREE.CylinderGeometry(4.2, 4.5, 0.9, 28), m.trim, cx, 0.45, cz);
     this.add(new THREE.CylinderGeometry(0.7, 1, 2.4, 12), m.trim, cx, 1.6, cz);
     this.add(new THREE.CylinderGeometry(1.8, 0.8, 0.4, 16), m.trim, cx, 2.8, cz);
-    this.water = this.mesh(new THREE.CylinderGeometry(3.8, 3.8, 0.1, 28), this.tone(['#5b5a47', '#5ea6bd', '#45c3dd'], { roughness: 0.15, metalness: 0.1 }), cx, 0.92, cz);
-    this.group.add(this.water);
+    this.add(new THREE.CylinderGeometry(3.8, 3.8, 0.1, 28), this.tone(['#5b5a47', '#5ea6bd', '#45c3dd']), cx, 0.92, cz);
     const jets = new THREE.Group();
-    const spray = new THREE.MeshStandardMaterial({ color: '#dff6ff', transparent: true, opacity: 0.6, roughness: 0.1 });
+    const spray = this.solid('#dff6ff');
     jets.add(this.mesh(new THREE.ConeGeometry(0.5, 2.4, 10), spray, 0, 1.2, 0));
     for (let k = 0; k < 6; k++) {
       const a = (k / 6) * Math.PI * 2;
@@ -358,19 +431,16 @@ export class City {
     for (const z of [15, 25, 28]) this.box(m.window, 0.16, 2.2, 1.8, 41.95, 1.8, z);
     for (const s of [-1, 1]) this.add(new THREE.CylinderGeometry(0.28, 0.3, 3.8, 10), m.trim, 40.8, 1.9, 20 + s * 2.1);
     this.box(m.trim, 2.6, 0.4, 5.4, 41, 3.8, 20);
-    this.box(m.pave, 5, 0.1, 5, 40, 0, 20);
-    this.box(m.pave, 3, 0.1, 9, 38.5, 0, 11);
+    this.slab(m.pave, 5, 0.1, 5, 40, 0, 20);
+    this.slab(m.pave, 3, 0.1, 9, 38.5, 0, 11);
   }
 
   /** The plot beside the factory shows who owns the robots. */
   private buildPlots(m: ReturnType<City['mats']>) {
-    this.box(m.pave, 14, 0.09, 26, 53, 0, -21);
+    this.slab(m.pave, 14, 0.09, 26, 53, 0, -21);
     const at = (g: THREE.Group) => {
       g.position.set(53, 0, -23);
-      g.scale.setScalar(0.001);
-      g.visible = false;
-      this.group.add(g);
-      this.plots.push(g);
+      this.plots.push(this.slot(g));
     };
 
     const fund = new THREE.Group();
@@ -380,9 +450,9 @@ export class City {
       fund.add(this.mesh(new THREE.CylinderGeometry(0.22, 0.22, 4, 8), this.solid('#fff8e8'), Math.cos(a) * 4.6, 2.2, Math.sin(a) * 4.6));
     }
     fund.add(this.mesh(new THREE.ConeGeometry(6.2, 2.4, 24), this.solid('#2fb39c'), 0, 5.4, 0));
-    fund.add(this.mesh(new THREE.SphereGeometry(1.2, 18, 14), this.solid('#ffc145', { metalness: 0.5, roughness: 0.3 }), 0, 1.7, 0));
+    fund.add(this.mesh(new THREE.SphereGeometry(1.2, 18, 14), this.solid('#ffc145'), 0, 1.7, 0));
     for (const s of [-1, 1]) for (let k = 0; k < 3; k++) {
-      const p = this.mesh(new THREE.BoxGeometry(3.4, 0.12, 2), this.solid('#26456f', { metalness: 0.4, roughness: 0.3 }), -3.6 + k * 3.7, 1.2, s * 9.5);
+      const p = this.mesh(new THREE.BoxGeometry(3.4, 0.12, 2), this.solid('#26456f'), -3.6 + k * 3.7, 1.2, s * 9.5);
       p.rotation.x = 0.5;
       fund.add(p);
     }
@@ -395,18 +465,18 @@ export class City {
       const z = k < 2 ? 4.6 : -4.6;
       shops.add(this.mesh(new THREE.BoxGeometry(5.4, 4 + k * 0.8, 7.6), this.solid(cols[k]!), x, 2 + k * 0.4, z));
       shops.add(this.mesh(new THREE.BoxGeometry(5.8, 0.4, 8), this.solid('#f3eee2'), x, 4.2 + k * 0.8, z));
-      shops.add(this.mesh(new THREE.BoxGeometry(3.4, 2.6, 0.2), this.solid('#30424e', { roughness: 0.3 }), x, 1.4, z + 3.85));
+      shops.add(this.mesh(new THREE.BoxGeometry(3.4, 2.6, 0.2), this.solid('#30424e'), x, 1.4, z + 3.85));
     }
     at(shops);
 
     const tower = new THREE.Group();
-    const dark = this.solid('#23262c', { metalness: 0.5, roughness: 0.35 });
-    const red = new THREE.MeshStandardMaterial({ color: '#ff3b2f', emissive: '#ff2a1c', emissiveIntensity: 1.5 });
+    const dark = this.solid('#23262c');
+    const red = this.lit('#ff3b2f');
     tower.add(this.mesh(new THREE.BoxGeometry(11, 5, 11), dark, 0, 2.5, 0));
     tower.add(this.mesh(new THREE.BoxGeometry(8, 34, 8), dark, 0, 19, 0));
     tower.add(this.mesh(new THREE.BoxGeometry(5, 7, 5), dark, 0, 39, 0));
     tower.add(this.mesh(new THREE.CylinderGeometry(0.12, 0.2, 9, 6), dark, 0, 47, 0));
-    for (let y = 8; y < 36; y += 3) tower.add(this.mesh(new THREE.BoxGeometry(8.1, 0.22, 8.1), this.solid('#5d7285', { metalness: 0.5, roughness: 0.25 }), 0, y, 0));
+    for (let y = 8; y < 36; y += 3) tower.add(this.mesh(new THREE.BoxGeometry(8.1, 0.22, 8.1), this.solid('#5d7285'), 0, y, 0));
     for (const s of [-1, 1]) tower.add(this.mesh(new THREE.BoxGeometry(0.4, 30, 0.2), red, s * 2.6, 19, 4.05));
     tower.add(this.mesh(new THREE.BoxGeometry(5.6, 0.5, 0.2), red, 0, 20, 4.06));
     for (let k = 0; k < 9; k++) tower.add(this.mesh(new THREE.BoxGeometry(1.4, 3, 0.4), this.solid('#4c4f55'), -6.6 + k * 1.65, 1.5, 11.6));
@@ -414,16 +484,14 @@ export class City {
   }
 
   private street(m: ReturnType<City['mats']>) {
-    this.lampMat = new THREE.MeshStandardMaterial({ color: '#fff3cf', emissive: '#ffdd94', emissiveIntensity: 0.4 });
-    const lamps = new THREE.InstancedMesh(new THREE.SphereGeometry(0.34, 10, 8), this.lampMat, 20);
-    const mtx = new THREE.Matrix4();
+    const lamp = this.tone(['#efe2bd', '#fff3cf', '#fff3cf']);
+    this.lampTone = lamp.userData.tone as number;
     for (let k = 0; k < 20; k++) {
       const x = -55 + (k % 10) * 12.2;
       const z = k < 10 ? -7 : 7;
-      this.add(new THREE.CylinderGeometry(0.09, 0.13, 5, 6), m.metal, x, 2.5, z);
-      lamps.setMatrixAt(k, mtx.makeTranslation(x, 5.1, z));
+      this.add(new THREE.CylinderGeometry(0.09, 0.13, 5, 5), m.metal, x, 2.5, z);
+      this.add(new THREE.SphereGeometry(0.34, 8, 6), lamp, x, 5.1, z);
     }
-    this.group.add(lamps);
     // Bus shelter
     this.box(m.metal, 5, 0.2, 1.8, -24, 2.7, 7.3);
     this.box(m.glass, 5, 2.4, 0.1, -24, 0.2, 8.1);
@@ -438,7 +506,7 @@ export class City {
       }
       const post = this.mesh(new THREE.BoxGeometry(0.3, 5.5, 0.3), this.solid('#34373b'), x, 2.75, 7.4);
       const cam = this.mesh(new THREE.BoxGeometry(0.6, 0.5, 1.1), this.solid('#1f2226'), x, 5.4, 6.8);
-      const eye = this.mesh(new THREE.SphereGeometry(0.16, 8, 6), new THREE.MeshStandardMaterial({ color: '#ff3b2f', emissive: '#ff2a1c', emissiveIntensity: 2 }), x, 5.4, 6.2);
+      const eye = this.mesh(new THREE.SphereGeometry(0.16, 8, 6), this.lit('#ff3b2f'), x, 5.4, 6.2);
       barrier.add(post, cam, eye);
     }
     this.prop(barrier, 0.32, 0.1);
@@ -466,16 +534,11 @@ export class City {
     const ctx = canvas.getContext('2d')!;
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;
-    const board = this.mesh(new THREE.BoxGeometry(11.6, 5.1, 0.4), this.solid('#1d2126'), 29.5, 8.2, 8.6);
-    const face = new THREE.Mesh(new THREE.PlaneGeometry(11.1, 4.7), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide }));
-    face.position.set(0, 0, -0.22);
-    face.rotation.y = Math.PI;
-    board.add(face);
-    const back = face.clone();
-    back.position.z = 0.22;
-    back.rotation.set(0, 0, 0);
-    board.add(back);
-    this.group.add(board);
+    this.add(new THREE.BoxGeometry(11.6, 5.1, 0.4), this.solid('#1d2126'), 29.5, 8.2, 8.6);
+    const face = this.mesh(new THREE.PlaneGeometry(11.1, 4.7), new THREE.MeshBasicMaterial({ map: tex, fog: false }), 29.5, 8.2, 8.83);
+    const back = this.mesh(face.geometry, face.material, 29.5, 8.2, 8.37);
+    back.rotation.y = Math.PI;
+    this.group.add(face, back);
     return { ctx, tex, text: '' };
   }
 
@@ -514,18 +577,19 @@ export class City {
     for (let k = 0; k < 9; k++) put(-54 + k * 5.4, 23 + rng() * 5);
     for (let k = 0; k < 40; k++) put(-100 + rng() * 200, k % 2 ? -50 - rng() * 8 : 50 + rng() * 10);
     for (const x of [56, 62]) put(x, 8.8);
-    const trunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.16, 0.26, 2.4, 6), this.solid('#6d5138'), spots.length);
+    const trunk = new THREE.InstancedMesh(this.tagged(new THREE.CylinderGeometry(0.16, 0.26, 2.4, 5, 1, true), this.solid('#6d5138')), paint({ colors: true }), spots.length);
     const crownGeo = mergeGeometries([
       new THREE.IcosahedronGeometry(1.7, 1).translate(0, 0, 0),
-      new THREE.IcosahedronGeometry(1.2, 1).translate(0.9, 0.7, 0.4),
-      new THREE.IcosahedronGeometry(1.1, 1).translate(-0.8, 0.9, -0.3),
+      new THREE.IcosahedronGeometry(1.2, 0).translate(0.9, 0.7, 0.4),
+      new THREE.IcosahedronGeometry(1.1, 0).translate(-0.8, 0.9, -0.3),
     ]);
-    const crown = new THREE.InstancedMesh(crownGeo, new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.95, flatShading: true }), spots.length);
+    crownGeo.computeVertexNormals();
+    const crown = new THREE.InstancedMesh(crownGeo, paint(), spots.length);
+    spots.forEach((_, i) => crown.setColorAt(i, new THREE.Color()));
     const mtx = new THREE.Matrix4();
     spots.forEach((t, i) => trunk.setMatrixAt(i, mtx.makeScale(t.s, t.s, t.s).setPosition(t.x, 1.2 * t.s, t.z)));
-    trunk.castShadow = crown.castShadow = true;
     trunk.frustumCulled = crown.frustumCulled = false;
-    this.trees = { crown, spots };
+    this.trees = { crown, trunk, spots };
     this.group.add(trunk, crown);
   }
 
@@ -552,82 +616,74 @@ export class City {
 
   private buildTents() {
     const colors = ['#5f7d8c', '#a86d4a', '#7c8157', '#8b5a5f'];
+    const geo = new THREE.ConeGeometry(1.75, 1.9, 4).rotateY(Math.PI / 4).translate(0, 0.95, 0).toNonIndexed();
+    geo.computeVertexNormals();
+    this.tents = new THREE.InstancedMesh(geo, paint(), 24);
+    this.tents.frustumCulled = false;
     for (let i = 0; i < 24; i++) {
-      const t = this.mesh(new THREE.ConeGeometry(1.75, 1.9, 4), this.solid(colors[i % 4]!, { flatShading: true }), 10 + (i % 8) * 3.4, 0.95, 38.4 + Math.floor(i / 8) * 4);
-      t.rotation.y = Math.PI / 4;
-      t.scale.setScalar(0.001);
-      t.visible = false;
-      this.group.add(t);
-      this.tents.push(t);
+      this.tents.setColorAt(i, new THREE.Color(colors[i % 4]!));
+      this.tents.setMatrixAt(i, new THREE.Matrix4().makeScale(0, 0, 0));
       this.tentSize.push(0);
     }
+    this.group.add(this.tents);
   }
 
   private buildCars() {
     const specs: ['x' | 'z', number, number][] = [['x', 1.9, 9], ['x', -1.9, -8], ['x', 1.9, 9], ['z', 1.9, -7], ['z', -1.9, 7.5]];
-    const paint = this.tone(['#33373c', '#4f86a6', '#3fb8a8'], { roughness: 0.4, metalness: 0.2 });
-    const glass = this.solid('#1f2c35', { roughness: 0.2 });
-    const wheel = this.solid('#1c1d1f');
-    specs.forEach(([axis, lane, speed], i) => {
-      const g = new THREE.Group();
-      g.add(this.mesh(new THREE.BoxGeometry(2, 1.5, 4.6), paint, 0, 1.15, 0));
-      g.add(this.mesh(new THREE.BoxGeometry(2.06, 0.62, 3.9), glass, 0, 1.45, 0));
-      for (const x of [-0.95, 0.95]) for (const z of [-1.4, 1.4]) {
-        const w = this.mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.3, 12), wheel, x, 0.42, z);
-        w.rotation.z = Math.PI / 2;
-        g.add(w);
-      }
-      this.group.add(g);
-      this.cars.push({ obj: g, axis, lane, speed, now: speed, pos: -100 + i * 47 });
-    });
+    const body = this.tone(['#33373c', '#4f86a6', '#3fb8a8']);
+    const g = new THREE.Group();
+    g.add(this.mesh(new THREE.BoxGeometry(2, 1.5, 4.6), body, 0, 1.15, 0));
+    g.add(this.mesh(new THREE.BoxGeometry(2.06, 0.62, 3.9), this.solid('#1f2c35'), 0, 1.45, 0));
+    for (const x of [-0.95, 0.95]) for (const z of [-1.4, 1.4]) {
+      const w = this.mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.3, 9), this.solid('#1c1d1f'), x, 0.42, z);
+      w.rotation.z = Math.PI / 2;
+      g.add(w);
+    }
+    this.carMesh = new THREE.InstancedMesh(this.stamp(g), paint({ tones: true, colors: true }), specs.length);
+    this.carMesh.frustumCulled = false;
+    this.group.add(this.carMesh);
+    specs.forEach(([axis, lane, speed], i) => this.cars.push({ axis, lane, speed, now: speed, pos: -100 + i * 47 }));
   }
 
   private buildDrones() {
-    const body = this.solid('#24272c', { metalness: 0.4 });
-    const light = new THREE.MeshStandardMaterial({ color: '#ff3b2f', emissive: '#ff2a1c', emissiveIntensity: 2.5 });
-    for (let i = 0; i < 4; i++) {
-      const g = new THREE.Group();
-      g.add(this.mesh(new THREE.BoxGeometry(1, 0.3, 1), body));
-      for (const x of [-0.8, 0.8]) for (const z of [-0.8, 0.8]) g.add(this.mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.06, 12), body, x, 0.12, z));
-      g.add(this.mesh(new THREE.SphereGeometry(0.2, 8, 6), light, 0, -0.22, 0));
-      g.visible = false;
-      this.group.add(g);
-      this.drones.push(g);
-    }
+    const g = new THREE.Group();
+    const body = this.solid('#24272c');
+    g.add(this.mesh(new THREE.BoxGeometry(1, 0.3, 1), body));
+    for (const x of [-0.8, 0.8]) for (const z of [-0.8, 0.8]) g.add(this.mesh(new THREE.CylinderGeometry(0.45, 0.45, 0.06, 8), body, x, 0.12, z));
+    g.add(this.mesh(new THREE.SphereGeometry(0.2, 8, 6), this.lit('#ff3b2f'), 0, -0.22, 0));
+    this.drones = new THREE.InstancedMesh(this.stamp(g), paint({ tones: true, colors: true }), 4);
+    this.drones.frustumCulled = false;
+    this.group.add(this.drones);
   }
 
   // ---------- every frame ----------
 
   update(t: number, dt: number, cityDt: number, hope: number, ownership: OptionIndex | null, tentSlots: ReadonlySet<number>, evening: number, walkers: { people: readonly Mover[]; robots: readonly Mover[] }) {
-    for (const { mat, tones, glow } of this.tinted) {
-      mixTones(mat.color, tones, hope);
-      if (glow) {
-        mat.emissive.set('#ffca6b');
-        mat.emissiveIntensity = (0.05 + evening * 0.75) * (0.25 + hope);
-      }
-    }
-    this.lampMat.emissiveIntensity = 0.2 + evening * 1.6;
-    for (const p of this.props) {
-      const s = smooth(0, 1, (hope - p.from) / (p.to - p.from));
-      p.obj.visible = s > 0.01;
-      p.obj.scale.set(1, Math.max(0.01, s), 1);
-    }
+    const c0 = new THREE.Color();
+    this.tinted.forEach(({ tones, glow }, i) => {
+      mixTones(c0, tones, hope);
+      shared.palette.value[i]!.set(c0.r, c0.g, c0.b, glow ? (0.05 + evening * 0.9) * (0.25 + hope) : 0);
+    });
+    shared.palette.value[this.lampTone]!.w = 0.2 + evening * 1.4;
+    for (const p of this.props) shared.grown.value[p.slot] = smooth(0, 1, (hope - p.from) / (p.to - p.from));
     this.updateTrees(hope);
 
     const ease = Math.min(1, dt * 1.6);
-    this.plots.forEach((g, i) => {
-      const s = (this.plotSize[i]! += ((ownership === i ? 1 : 0) - this.plotSize[i]!) * ease);
-      g.visible = s > 0.01;
-      g.scale.set(1, Math.max(0.01, s), 1);
+    const o = new THREE.Object3D();
+    this.plots.forEach((slot, i) => {
+      shared.grown.value[slot] = this.plotSize[i]! += ((ownership === i ? 1 : 0) - this.plotSize[i]!) * ease;
     });
-    this.tents.forEach((o, i) => {
-      const s = (this.tentSize[i]! += ((tentSlots.has(i) ? 1 : 0) - this.tentSize[i]!) * ease * 1.5);
-      o.visible = s > 0.02;
-      o.scale.setScalar(Math.max(0.01, s));
-      o.position.y = 0.95 * s;
+    this.tentSize.forEach((was, i) => {
+      const s = (this.tentSize[i] = was + ((tentSlots.has(i) ? 1 : 0) - was) * ease * 1.5);
+      o.position.set(10 + (i % 8) * 3.4, 0, 38.4 + Math.floor(i / 8) * 4);
+      o.scale.setScalar(s < 0.02 ? 0 : s);
+      o.updateMatrix();
+      this.tents.setMatrixAt(i, o.matrix);
     });
+    this.tents.instanceMatrix.needsUpdate = true;
+    o.scale.setScalar(1);
 
-    for (const c of this.cars) {
+    this.cars.forEach((c, i) => {
       // Cars wait for anyone on the road ahead, and for the car in front.
       const ahead = (along: number, across: number, reach: number) => {
         const d = (along - c.pos) * Math.sign(c.speed);
@@ -640,11 +696,15 @@ export class City {
       c.pos += c.now * cityDt;
       if (Math.abs(c.pos) > 110) c.pos = -Math.sign(c.speed) * 110;
       const s = Math.sign(c.speed);
-      if (c.axis === 'x') { c.obj.position.set(c.pos, 0, c.lane); c.obj.rotation.y = s * Math.PI / 2; }
-      else { c.obj.position.set(c.lane, 0, c.pos); c.obj.rotation.y = s > 0 ? 0 : Math.PI; }
-    }
+      if (c.axis === 'x') o.position.set(c.pos, 0, c.lane);
+      else o.position.set(c.lane, 0, c.pos);
+      o.rotation.y = c.axis === 'x' ? (s * Math.PI) / 2 : s > 0 ? 0 : Math.PI;
+      o.updateMatrix();
+      this.carMesh.setMatrixAt(i, o.matrix);
+    });
+    this.carMesh.instanceMatrix.needsUpdate = true;
+    o.rotation.y = 0;
 
-    const o = new THREE.Object3D();
     const thick = 0.35 + (1 - hope) * 1.25;
     for (let i = 0; i < 28; i++) {
       const life = (t * 0.09 + i / 14) % 1;
@@ -657,12 +717,14 @@ export class City {
     this.smoke.instanceMatrix.needsUpdate = true;
 
     this.droneSize += ((ownership === 2 && hope < 0.36 ? 1 : 0) - this.droneSize) * ease;
-    this.drones.forEach((g, i) => {
-      g.visible = this.droneSize > 0.02;
+    this.drones.visible = this.droneSize > 0.02;
+    for (let i = 0; i < 4; i++) {
       const a = t * 0.35 + i * 1.6;
-      g.position.set((i % 2 ? 22 : -20) + Math.cos(a) * 17, 13 + Math.sin(t * 1.3 + i) * 1.2, (i % 2 ? 20 : -4) + Math.sin(a) * 13);
-      g.scale.setScalar(Math.max(0.01, this.droneSize * 1.3));
-    });
-    this.water.position.y = 0.92 + Math.sin(t * 2) * 0.015;
+      o.position.set((i % 2 ? 22 : -20) + Math.cos(a) * 17, 13 + Math.sin(t * 1.3 + i) * 1.2, (i % 2 ? 20 : -4) + Math.sin(a) * 13);
+      o.scale.setScalar(this.droneSize * 1.3);
+      o.updateMatrix();
+      this.drones.setMatrixAt(i, o.matrix);
+    }
+    this.drones.instanceMatrix.needsUpdate = true;
   }
 }

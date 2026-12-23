@@ -41,6 +41,7 @@ The key stays on the server. Never put it in a `VITE_` variable, because those a
 
 - `src/sim` is the city itself: people, robots, jobs, moods and scores. It has no graphics, and the same seed and choices always give the same city.
 - `src/view` draws that city with three.js. All models are built in code, so there are no asset files or licences to manage.
+- The city is made to run on a basic computer without a graphics card. `src/view/paint.ts` draws everything with one light shader, buildings are merged into a single shape, and shadows are drawn once and reused. If a computer still can't keep up, the picture gets a little softer instead of slower. The browser does need WebGL, which current browsers on ordinary laptops and PCs normally have.
 - `src/ui` holds the panels, decisions and ending.
 - `src/characters` holds the written lines and asks the server for live ones.
 - `server` holds the AI key and the daily limit. It builds each prompt from checked facts, and characters can only pick actions the simulation allows.
