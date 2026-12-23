@@ -2,11 +2,20 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Mover, Sim } from '../sim/sim.ts';
 import { City } from './city.ts';
-import { Actors } from './actors.ts';
+import { Actors, isOutside } from './actors.ts';
+import type { DecisionId } from '../sim/decisions.ts';
+import { DATA_X } from '../sim/layout.ts';
 import { shared } from './paint.ts';
 import { hopeOf, mixTones, smooth, toColors } from './look.ts';
 
-export type Picked = { type: 'person' | 'robot'; id: number };
+export type Picked = { type: 'person' | 'robot' | 'civic'; id: number };
+
+export type Spot = readonly [x: number, z: number, distance: number];
+/** Where to look after each decision, so the change is easy to see. */
+export const FOCUS: Record<DecisionId, Spot> = {
+  ownership: [48, -16, 62], jobs: [30, 20, 52], enforcement: [0, 4, 48], control: [98, -18, 58], asi: [100, -20, 66],
+  restart: [22, 22, 46], mistake: [-74, -12, 48], privacy: [-4, 2, 46], lastword: [44, 32, 50],
+};
 
 /** Share of full resolution at each step down. */
 const RATIOS = [1, 0.8, 0.65, 0.5];
@@ -76,9 +85,10 @@ export class Stage {
     this.controls.enableDamping = true;
     this.controls.maxPolarAngle = 1.45;
     this.controls.minDistance = 9;
-    this.controls.maxDistance = 125;
-    this.controls.addEventListener('start', () => { this.touched = true; });
+    this.controls.maxDistance = 190;
+    this.controls.addEventListener('start', () => { this.touched = true; this.goal = null; });
     this.home();
+    this.jump();
     new ResizeObserver(() => this.resize()).observe(canvas);
     this.resize();
   }
@@ -89,12 +99,41 @@ export class Stage {
   /** True once the viewer has moved the camera; until then it drifts slowly. */
   touched = false;
 
-  home() {
+  /** Where the camera is gliding to, if anywhere. */
+  private goal: { target: THREE.Vector3; eye: THREE.Vector3 } | null = null;
+
+  /** Tall phone screens need to stand further back. */
+  private get back() { return this.canvas.clientWidth < this.canvas.clientHeight ? 1.45 : 1; }
+
+  private glide(target: THREE.Vector3, eye: THREE.Vector3) {
     this.follow = null;
+    this.goal = { target, eye };
+  }
+
+  /** Glide back to the middle of the city. */
+  home() {
+    const f = this.back;
     this.touched = false;
-    this.controls.target.set(9, 1, 4);
-    const far = this.canvas.clientWidth < this.canvas.clientHeight ? 1.45 : 1;
-    this.camera.position.set(17 * far, 41 * far, 76 * far);
+    this.glide(new THREE.Vector3(9, 1, 4), new THREE.Vector3(17 * f, 41 * f, 76 * f));
+  }
+
+  wholeCity() {
+    const f = this.back;
+    this.touched = true;
+    this.glide(new THREE.Vector3(8, 0, 0), new THREE.Vector3(12, 88 * f, 128 * f));
+  }
+
+  lookAt([x, z, distance]: Spot) {
+    const d = distance * this.back;
+    this.glide(new THREE.Vector3(x, 3, z), new THREE.Vector3(x - d * 0.18, d * 0.52, z + d * 0.84));
+  }
+
+  /** Skip the glide and go straight there. */
+  jump() {
+    if (!this.goal) return;
+    this.controls.target.copy(this.goal.target);
+    this.camera.position.copy(this.goal.eye);
+    this.goal = null;
   }
 
   /** Drop the drawing resolution one step if this computer can't keep up. It never flickers back up. */
@@ -132,9 +171,13 @@ export class Stage {
 
   /** Screen position of someone, for name tags. Null when off screen. */
   project(sim: Sim, p: Picked, blend: number, height = 3): { x: number; y: number } | null {
-    const m = this.mover(sim, p);
-    if (!m) return null;
-    this.actors.position(m, blend, this.v).setY(height).project(this.camera);
+    if (p.type === 'civic') this.v.set(DATA_X, 18, -22);
+    else {
+      const m = this.mover(sim, p);
+      if (!m) return null;
+      this.actors.position(m, blend, this.v).setY(height);
+    }
+    this.v.project(this.camera);
     if (this.v.z > 1 || Math.abs(this.v.x) > 1.05 || Math.abs(this.v.y) > 1.05) return null;
     return { x: ((this.v.x + 1) / 2) * this.canvas.clientWidth, y: ((1 - this.v.y) / 2) * this.canvas.clientHeight };
   }
@@ -149,8 +192,8 @@ export class Stage {
       const d = Math.hypot(s.x - x, s.y - y);
       if (d < near) { near = d; best = p; }
     };
-    for (const p of sim.people) if (!p.gone && (p.moving || p.place.id === 'square' || p.place.id === 'tent')) test({ type: 'person', id: p.id });
-    for (const r of sim.robots) test({ type: 'robot', id: r.id });
+    for (const p of sim.people) if (!p.gone && isOutside(p)) test({ type: 'person', id: p.id });
+    for (const r of sim.robots) if (isOutside(r)) test({ type: 'robot', id: r.id });
     return best;
   }
 
@@ -167,7 +210,9 @@ export class Stage {
     mixTones(top.value, this.tones.top, this.hope).multiplyScalar(1 - this.evening * 0.3);
     mixTones(low.value, this.tones.low, this.hope).lerp(this.dusk, this.evening * 0.45);
     shared.fogColor.value.copy(low.value);
-    shared.fogRange.value.set(62 + this.hope * 68, 200 + this.hope * 140);
+    // From high up the haze starts further away, so the whole city stays visible.
+    const away = Math.max(0, this.camera.position.distanceTo(this.controls.target) - 85) * 1.15;
+    shared.fogRange.value.set(62 + this.hope * 68 + away, 200 + this.hope * 140 + away);
     mixTones(shared.sunColor.value, this.tones.sun, this.hope).lerp(this.dusk, this.evening * 0.5);
     shared.sunColor.value.multiplyScalar((0.62 + this.hope * 0.62) * (1 - this.evening * 0.4));
     shared.skyColor.value.copy(top.value).lerp(low.value, 0.55).multiplyScalar(0.92 - this.hope * 0.12);
@@ -175,8 +220,17 @@ export class Stage {
 
     this.tents.clear();
     for (const p of sim.people) if (p.tent !== null && !p.gone) this.tents.add(p.tent);
-    this.city.update(this.time, dt, cityDt, this.hope, sim.ownership, this.tents, this.evening, sim);
-    this.actors.update(sim, this.time, dt, blend);
+    this.city.update(this.time, dt, cityDt, this.hope, sim, this.tents, this.evening);
+    this.actors.setPatrol(sim.pick('enforcement') !== 2);
+    this.actors.update(sim, this.time, dt, blend, this.camera.position);
+
+    if (calm) this.jump();
+    if (this.goal) {
+      const k = 1 - Math.exp(-dt * 1.7);
+      this.controls.target.lerp(this.goal.target, k);
+      this.camera.position.lerp(this.goal.eye, k);
+      if (this.camera.position.distanceTo(this.goal.eye) < 0.4) this.goal = null;
+    }
 
     if (this.follow) {
       const m = this.mover(sim, this.follow);
@@ -189,9 +243,9 @@ export class Stage {
         if (away > 34) this.camera.position.lerp(this.controls.target, 1 - Math.exp(-dt * 0.9));
       } else this.follow = null;
     }
-    this.controls.autoRotate = !this.touched && !this.follow && !calm;
+    this.controls.autoRotate = !this.touched && !this.follow && !this.goal && !calm;
     this.controls.autoRotateSpeed = 0.22;
-    this.controls.target.x = Math.max(-60, Math.min(60, this.controls.target.x));
+    this.controls.target.x = Math.max(-100, Math.min(112, this.controls.target.x));
     this.controls.target.z = Math.max(-45, Math.min(48, this.controls.target.z));
     this.controls.target.y = Math.max(0, Math.min(14, this.controls.target.y));
     this.controls.update();

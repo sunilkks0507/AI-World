@@ -1,8 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { HOME_BACK_Z, HOME_FRONT_Z, HOME_X, SHOP_X, SQUARE } from '../sim/layout.ts';
-import type { Mover } from '../sim/sim.ts';
-import type { OptionIndex } from '../sim/decisions.ts';
+import { CROSSINGS, DATA_X, EAST_X, HOME_BACK_Z, HOME_FRONT_Z, HOME_X, HOSPITAL_X, OFFICE_X, PARK, SHOP_X, SQUARE, TENTS, tentSpot } from '../sim/layout.ts';
+import type { Mover, Sim } from '../sim/sim.ts';
 import { mixTones, smooth, toColors, type Tones } from './look.ts';
 import { GLOWING, MAX_PROPS, MAX_TONES, OWN_COLOR, paint, shadowPaint, shared, tag } from './paint.ts';
 import { createRng } from '../sim/rng.ts';
@@ -12,7 +11,7 @@ type Mat = THREE.MeshBasicMaterial;
 
 const SHADE_CAMERA = new THREE.Camera();
 
-/** Builds the district out of simple shapes and changes its look as hope rises or falls. */
+/** Builds the city out of simple shapes and changes its look as hope rises or falls. */
 export class City {
   readonly group = new THREE.Group();
   private readonly tinted: { tones: [THREE.Color, THREE.Color, THREE.Color]; glow: boolean }[] = [];
@@ -21,9 +20,9 @@ export class City {
   private readonly solidShapes: THREE.BufferGeometry[] = [];
   /** Objects that grow in or shrink away as hope moves from `from` to `to`. */
   private readonly props: { slot: number; from: number; to: number }[] = [];
-  private readonly plots: number[] = [];
+  /** Objects that appear because of a decision or a score: `on` gives their size from 0 to 1. */
+  private readonly cues: { slot: number; size: number; on: (sim: Sim) => number }[] = [];
   private slots = 0;
-  private readonly plotSize = [0, 0, 0];
   private tents!: THREE.InstancedMesh;
   private readonly tentSize: number[] = [];
   private carMesh!: THREE.InstancedMesh;
@@ -46,6 +45,11 @@ export class City {
     this.factory(m);
     this.square(m);
     this.hall(m);
+    this.hospital(m);
+    this.park(m);
+    this.offices(m);
+    this.dataCentre(m);
+    this.council();
     this.buildPlots(m);
     this.street(m);
     this.backdrop(m);
@@ -78,7 +82,7 @@ export class City {
     };
     scene.add(new THREE.Mesh(standing, shadowPaint(true)), twin(this.trees.crown), twin(this.trees.trunk), twin(this.tents));
     for (const o of scene.children) o.frustumCulled = false;
-    const target = new THREE.WebGLRenderTarget(1280, 1024, { samples: 4, depthBuffer: false });
+    const target = new THREE.WebGLRenderTarget(1856, 1024, { samples: 4, depthBuffer: false });
     shared.shadowMap.value = target.texture;
     return { scene, target, hope: -1, size: -1, at: 0 };
   }
@@ -86,7 +90,7 @@ export class City {
   /** Redraw the shadow picture if enough has changed. Returns quickly when nothing has. */
   updateShade(renderer: THREE.WebGLRenderer, now: number, hope: number) {
     const s = this.shade;
-    const size = [...this.plotSize, ...this.tentSize].reduce((a, b) => a + b, 0);
+    const size = this.cues.reduce((a, c) => a + c.size, 0) + this.tentSize.reduce((a, b) => a + b, 0);
     if (now - s.at < 0.6 && s.at > 0) return;
     if (Math.abs(hope - s.hope) < 0.015 && Math.abs(size - s.size) < 0.04) return;
     Object.assign(s, { hope, size, at: now });
@@ -209,28 +213,42 @@ export class City {
     this.props.push({ slot: this.slot(obj), from, to });
   }
 
+  /** Something that grows in when `on` says so. */
+  private cue(obj: THREE.Object3D, on: (sim: Sim) => number | boolean) {
+    this.cues.push({ slot: this.slot(obj), size: 0, on: (sim) => Number(on(sim)) });
+  }
+
+  private set(x: number, z: number, ...parts: THREE.Mesh[]) {
+    const g = new THREE.Group();
+    g.add(...parts);
+    g.position.set(x, 0, z);
+    return g;
+  }
+
+  private block(mat: Mat, w: number, h: number, d: number, x: number, y: number, z: number) {
+    return this.mesh(new THREE.BoxGeometry(w, h, d), mat, x, y + h / 2, z);
+  }
+
   // ---------- places ----------
 
   private ground(m: ReturnType<City['mats']>) {
-    this.slab(m.grass, 260, 1, 220, 0, -1.06, 0);
-    this.slab(m.road, 260, 0.04, 8, 0, -0.03, 0);
+    this.slab(m.grass, 360, 1, 230, 0, -1.06, 0);
+    this.slab(m.road, 360, 0.04, 8, 0, -0.03, 0);
     this.slab(m.road, 8, 0.04, 220, 0, -0.03, 0);
     for (const sx of [-1, 1]) {
       for (const sz of [-1, 1]) {
-        this.slab(m.pave, 126, 0.12, 3, sx * 67, -0.02, sz * 5.6);
+        this.slab(m.pave, 172, 0.12, 3, sx * 90, -0.02, sz * 5.6);
         this.slab(m.pave, 3, 0.12, 103, sx * 5.6, -0.02, sz * 58.6);
       }
     }
-    for (let i = -12; i <= 12; i++) {
+    for (let i = -17; i <= 17; i++) {
       if (i === 0) continue;
       this.slab(m.line, 3, 0.02, 0.25, i * 10, 0.01, 0);
-      this.slab(m.line, 0.25, 0.02, 3, 0, 0.01, i * 9);
+      if (Math.abs(i) <= 12) this.slab(m.line, 0.25, 0.02, 3, 0, 0.01, i * 9);
     }
-    for (const s of [-1, 1]) {
-      for (let k = -3; k <= 3; k++) {
-        this.slab(m.line, 1.8, 0.02, 0.6, s * 6.5, 0.012, k * 1.1);
-        this.slab(m.line, 0.6, 0.02, 1.8, k * 1.1, 0.012, s * 5.4);
-      }
+    for (let k = -3; k <= 3; k++) {
+      for (const x of CROSSINGS) this.slab(m.line, 1.8, 0.02, 0.6, x, 0.012, k * 1.1);
+      for (const s of [-1, 1]) this.slab(m.line, 0.6, 0.02, 1.8, k * 1.1, 0.012, s * 5.4);
     }
   }
 
@@ -247,32 +265,7 @@ export class City {
       for (const s of [-1, 1]) this.box(m.window, 1.4, 1.3, 0.15, x + s * 2.4, 1.6, z + 3);
       this.box(m.wood, 0.9, 2.2, 0.9, x + 2.2, 6.1, z - 1.6);
 
-      const bz = HOME_BACK_Z;
-      const floors = 3 + (i % 2);
-      this.box(walls[(i + 2) % 4]!, 8.4, floors * 3 + 0.6, 8.6, x, 0, bz);
-      this.box(m.flat, 8.9, 0.5, 9.1, x, floors * 3 + 0.6, bz);
-      this.box(m.metal, 1.8, 1.2, 1.8, x - 2, floors * 3 + 1.1, bz - 1.5);
-      this.box(m.wood, 1.6, 2.4, 0.2, x, 0, bz + 4.35);
-      for (let f = 0; f < floors; f++) {
-        for (const s of [-1, 0, 1]) {
-          if (f === 0 && s === 0) continue;
-          this.box(m.window, 1.4, 1.4, 0.15, x + s * 2.6, f * 3 + 1.2, bz + 4.33);
-          if (f > 0) this.box(m.trim, 1.8, 0.6, 0.7, x + s * 2.6, f * 3 + 0.5, bz + 4.6);
-        }
-        for (const s of [-1, 1]) {
-          for (const k of [-1, 1]) this.box(m.window, 0.15, 1.4, 1.5, x + s * 4.23, f * 3 + 1.2, bz + k * 2);
-        }
-      }
-      // Solar panels and roof gardens appear when things go well.
-      const roof = new THREE.Group();
-      for (let k = 0; k < 3; k++) {
-        const panel = this.mesh(new THREE.BoxGeometry(2, 0.1, 2.4), this.solid('#26456f'), -2 + k * 2.3, 0.6, 2);
-        panel.rotation.x = 0.35;
-        roof.add(panel);
-      }
-      roof.add(this.mesh(new THREE.BoxGeometry(3.2, 0.5, 2.6), this.solid('#4f9d4d'), 2, 0.2, -2));
-      roof.position.set(x, floors * 3 + 1.1, bz);
-      this.prop(roof, 0.6, 0.85);
+      this.flats(m, walls[(i + 2) % 4]!, x, HOME_BACK_Z, 3 + (i % 2));
 
       const boards = new THREE.Group();
       for (const s of [-1, 1]) {
@@ -294,6 +287,37 @@ export class City {
       flowers.position.set(x, 0, z + 3.7);
       this.prop(flowers, 0.55, 0.8);
     });
+    EAST_X.forEach((x, i) => {
+      this.flats(m, walls[i * 2]!, x, HOME_FRONT_Z - 2.4, 4 - i);
+      this.slab(m.pave, 2, 0.1, 7, x, 0, -10);
+    });
+  }
+
+  private flats(m: ReturnType<City['mats']>, wall: Mat, x: number, bz: number, floors: number) {
+    this.box(wall, 8.4, floors * 3 + 0.6, 8.6, x, 0, bz);
+    this.box(m.flat, 8.9, 0.5, 9.1, x, floors * 3 + 0.6, bz);
+    this.box(m.metal, 1.8, 1.2, 1.8, x - 2, floors * 3 + 1.1, bz - 1.5);
+    this.box(m.wood, 1.6, 2.4, 0.2, x, 0, bz + 4.35);
+    for (let f = 0; f < floors; f++) {
+      for (const s of [-1, 0, 1]) {
+        if (f === 0 && s === 0) continue;
+        this.box(m.window, 1.4, 1.4, 0.15, x + s * 2.6, f * 3 + 1.2, bz + 4.33);
+        if (f > 0) this.box(m.trim, 1.8, 0.6, 0.7, x + s * 2.6, f * 3 + 0.5, bz + 4.6);
+      }
+      for (const s of [-1, 1]) {
+        for (const k of [-1, 1]) this.box(m.window, 0.15, 1.4, 1.5, x + s * 4.23, f * 3 + 1.2, bz + k * 2);
+      }
+    }
+    // Solar panels and roof gardens appear when things go well.
+    const roof = new THREE.Group();
+    for (let k = 0; k < 3; k++) {
+      const panel = this.mesh(new THREE.BoxGeometry(2, 0.1, 2.4), this.solid('#26456f'), -2 + k * 2.3, 0.6, 2);
+      panel.rotation.x = 0.35;
+      roof.add(panel);
+    }
+    roof.add(this.mesh(new THREE.BoxGeometry(3.2, 0.5, 2.6), this.solid('#4f9d4d'), 2, 0.2, -2));
+    roof.position.set(x, floors * 3 + 1.1, bz);
+    this.prop(roof, 0.6, 0.85);
   }
 
   private shops(m: ReturnType<City['mats']>) {
@@ -435,12 +459,181 @@ export class City {
     this.slab(m.pave, 3, 0.1, 9, 38.5, 0, 11);
   }
 
+  private hospital(m: ReturnType<City['mats']>) {
+    const x = HOSPITAL_X;
+    const teal = this.solid('#1c9a86');
+    this.slab(m.pave, 32, 0.09, 8, x, 0, -10.5);
+    this.box(m.wallD, 26, 10, 13, x, 0, -21);
+    this.box(m.wallC, 11, 15, 12, x - 3, 0, -29);
+    this.box(m.flat, 26.6, 0.5, 13.6, x, 10, -21);
+    this.box(m.flat, 11.6, 0.5, 12.6, x - 3, 15, -29);
+    for (let f = 0; f < 3; f++) for (let k = 0; k < 7; k++) {
+      if (f || Math.abs(k - 3) > 1) this.box(m.window, 2, 1.5, 0.16, x - 10.5 + k * 3.5, 1.4 + f * 3, -14.45);
+    }
+    this.box(m.trim, 9, 0.5, 4.4, x, 3.4, -12.6);
+    for (const s of [-1, 1]) this.box(m.trim, 0.4, 3.4, 0.4, x + s * 4, 0, -11);
+    this.box(m.glass, 5, 3, 0.2, x, 0, -14.4);
+    this.box(teal, 1.2, 4, 0.4, x + 9, 10.5, -14.6);
+    this.box(teal, 4, 1.2, 0.42, x + 9, 11.9, -14.6);
+
+    const flower = ['#ffffff', '#ff9ff3', '#ffd23f'];
+    const stones = new THREE.Group();
+    for (let k = 0; k < 4; k++) {
+      stones.add(this.block(this.solid('#f4f1ea'), 0.9, 2 + (k % 2) * 0.5, 0.5, k * 1.8, 0, 0));
+      for (let i = 0; i < 4; i++) stones.add(this.mesh(new THREE.SphereGeometry(0.24, 5, 4), this.solid(flower[i % 3]!), k * 1.8 - 0.5 + i * 0.35, 0.2, 0.7));
+    }
+    stones.position.set(x + 7, 0, -9);
+    this.cue(stones, (sim) => sim.pick('mistake') === 0);
+
+    // Overflow wards outside when too many people are ill.
+    const wards = new THREE.Group();
+    for (let k = 0; k < 3; k++) {
+      const wx = -11.5 + k * 4.6;
+      const roof = this.mesh(new THREE.CylinderGeometry(1.9, 1.9, 5, 8, 1, false, -Math.PI / 2, Math.PI).rotateX(-Math.PI / 2), this.solid('#e9e6dc'), wx, 0, 0);
+      wards.add(roof, this.block(teal, 0.4, 1.3, 0.1, wx, 0.3, 2.5), this.block(teal, 1.3, 0.4, 0.12, wx, 0.75, 2.5));
+    }
+    wards.position.set(x, 0, -10.2);
+    this.cue(wards, (sim) => 1 - smooth(22, 34, sim.scores[4]));
+  }
+
+  private park(m: ReturnType<City['mats']>) {
+    const [cx, cz] = PARK;
+    const ring = (mat: Mat, from: number, to: number, y: number) => this.add(new THREE.RingGeometry(from, to, 36, 2).rotateX(-Math.PI / 2), mat, cx, y, cz, 0, 0, true);
+    ring(this.tone(['#6b6647', '#7db35a', '#63c04f']), 10.8, 21, 0.03);
+    ring(m.pave, 8.6, 10.8, 0.05);
+    ring(this.tone(['#4f5343', '#5ea6bd', '#4cc3dd']), 0, 8.6, 0.06);
+    this.slab(m.pave, 2.6, 0.1, 9, -66, 0, 10);
+    this.slab(m.pave, 7, 0.09, 2.6, -68.5, 0, 15);
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * Math.PI * 2 + 0.3;
+      this.box(m.wood, 2.4, 0.5, 0.7, cx + Math.cos(a) * 12, 0, cz + Math.sin(a) * 12, -a + Math.PI / 2);
+    }
+    for (const s of [-1, 1]) this.box(m.trim, 0.7, 3.6, 0.7, -66 + s * 2, 0, 7.6);
+    this.box(m.trim, 5, 0.6, 0.8, -66, 3.6, 7.6);
+
+    // A playground, boats and picnics when life is good.
+    const play = new THREE.Group();
+    const at = (mesh: THREE.Mesh, rz = 0) => { mesh.rotation.z = rz; play.add(mesh); };
+    at(this.block(this.solid('#ff8a5b'), 0.3, 3.2, 0.3, -13, 0, -12));
+    at(this.block(this.solid('#ff8a5b'), 0.3, 3.2, 0.3, -13, 0, -10));
+    at(this.mesh(new THREE.BoxGeometry(5, 0.2, 1.7), this.solid('#ffd23f'), -10.8, 1.7, -11), -0.62);
+    at(this.mesh(new THREE.ConeGeometry(2, 1.6, 6), this.solid('#36b8a4'), -13.6, 4, -11));
+    for (const [x, z, c] of [[-3, 2, '#ef5b3f'], [3.5, -2.5, '#ffffff'], [1, 5, '#ffc145']] as const) {
+      at(this.block(this.solid(c), 2.2, 0.5, 1, x, 0.1, z));
+      at(this.mesh(new THREE.ConeGeometry(0.9, 2.2, 3), this.solid('#fff8e8'), x, 1.8, z));
+    }
+    for (const [x, z, c] of [[13, 6, '#ff6f61'], [9, 12, '#4f9de0'], [15, -2, '#ffd23f']] as const) at(this.block(this.solid(c), 2.6, 0.08, 2.2, x, 0.05, z));
+    play.position.set(cx, 0, cz);
+    this.cue(play, (sim) => smooth(54, 64, sim.scores[4]));
+  }
+
+  private offices(m: ReturnType<City['mats']>) {
+    const walls = [m.wallC, m.glass, m.wallD];
+    const card = this.solid('#f4f1e8');
+    OFFICE_X.forEach((x, i) => {
+      const floors = [5, 6, 4][i]!;
+      const h = floors * 3.1;
+      this.box(walls[i]!, 9.8, h, 10, x, 0, 16.4);
+      this.box(m.flat, 10.2, 0.5, 10.4, x, h, 16.4);
+      this.box(m.metal, 2.6, 1.4, 2.6, x + 1.6, h + 0.5, 17);
+      this.box(m.trim, 4, 0.3, 2, x, 3, 10.6);
+      this.box(m.wood, 2.4, 2.8, 0.2, x, 0, 11.35);
+      for (let f = 1; f < floors; f++) {
+        for (const z of [11.35, 21.45]) this.box(m.window, 8.6, 1.5, 0.16, x, f * 3.1 + 0.8, z);
+        for (const s of [-1, 1]) this.box(m.window, 0.16, 1.5, 8.6, x + s * 4.93, f * 3.1 + 0.8, 16.4);
+      }
+      this.slab(m.pave, 5, 0.1, 5, x, 0, 9.2);
+      // Once AI does the office work, the floors are offered for rent.
+      const board = this.set(x + 3.4, 9.6,
+        this.block(card, 0.15, 3, 0.15, -1, 0, 0), this.block(card, 0.15, 3, 0.15, 1, 0, 0),
+        this.block(this.solid('#c2491d'), 2.6, 1.5, 0.15, 0, 1.9, 0.1), this.block(card, 1.8, 0.4, 0.1, 0, 2.5, 0.2));
+      this.cue(board, (sim) => sim.stats.officeWorkers < [42, 24, 10][i]!);
+    });
+  }
+
+  /** CIVIC's home. It grows with the powers it is given. */
+  private dataCentre(m: ReturnType<City['mats']>) {
+    const x = DATA_X;
+    const z = -22;
+    const dark = this.solid('#23262c');
+    const cream = this.solid('#f4f1e8');
+    const yellow = this.solid('#ffc145');
+    const teal = this.lit('#27d3bd');
+    const red = this.lit('#ff3b2f');
+    this.slab(m.pave, 30, 0.09, 8, x, 0, -10.5);
+    this.box(m.factory, 24, 6.5, 15, x, 0, z);
+    this.box(m.flat, 24.6, 0.5, 15.6, x, 6.5, z);
+    this.box(m.glass, 4.4, 3.2, 0.2, x, 0, -14.4);
+    for (let k = 0; k < 8; k++) if (Math.abs(k - 3.5) > 1) {
+      this.box(m.metal, 1.6, 3.6, 0.2, x - 10 + k * 2.86, 1, -14.42);
+      this.box(teal, 1.6, 0.16, 0.24, x - 10 + k * 2.86, 4.9, -14.42);
+    }
+    for (const s of [-1, 1]) for (let k = 0; k < 3; k++) this.add(new THREE.CylinderGeometry(1.3, 1.3, 1.2, 10), m.metal, x + s * 9, 7.6, z - 4.5 + k * 4.4);
+
+    // People keep a control room beside the machine, or the machine grows without one.
+    const room = this.set(x - 17.5, z + 4,
+      this.block(cream, 7, 0.6, 7, 0, 0, 0), this.block(this.solid('#8fd3e0'), 6, 3.6, 6, 0, 0.6, 0), this.block(cream, 7, 0.5, 7, 0, 4.2, 0),
+      this.mesh(new THREE.SphereGeometry(1, 10, 8), teal, 0, 6, 0), this.block(cream, 5, 0.4, 0.4, 5.4, 3, 0));
+    this.cue(room, (sim) => sim.pick('control') === 1);
+    const stacks = new THREE.Group();
+    for (const [dx, h] of [[0, 21], [6, 15]] as const) {
+      stacks.add(this.block(dark, 5, h, 9, dx, 0, 0));
+      for (let y = 3; y < h; y += 3) stacks.add(this.block(red, 5.1, 0.18, 9.1, dx, y, 0));
+    }
+    stacks.position.set(x + 16, 0, z);
+    this.cue(stacks, (sim) => sim.pick('control') === 2);
+
+    const roof = (g: THREE.Group) => { g.position.y = 7; return g; };
+    const dome = (color: string) => this.mesh(new THREE.SphereGeometry(4.6, 14, 6, 0, Math.PI * 2, 0, Math.PI / 2), this.solid(color), 0, 0, 0);
+    this.cue(roof(this.set(x, z, dome('#6e757b'), this.block(yellow, 9.4, 0.7, 0.8, 0, 0.4, 4.3), this.block(yellow, 0.8, 4.8, 0.6, 0, 0, 0))), (sim) => sim.pick('asi') === 0);
+    const staged = this.set(x, z, dome('#a9e4e6'), this.mesh(new THREE.SphereGeometry(1.8, 12, 9), teal, 0, 5.6, 0));
+    for (let k = 0; k < 6; k++) staged.add(this.block(cream, 0.3, 7.6, 0.3, Math.cos(k * 1.047) * 5.4, 0, Math.sin(k * 1.047) * 5.4));
+    staged.add(this.mesh(new THREE.TorusGeometry(5.4, 0.18, 5, 18).rotateX(Math.PI / 2), cream, 0, 7.6, 0));
+    this.cue(roof(staged), (sim) => sim.pick('asi') === 1);
+    const spire = this.set(x, z, this.mesh(new THREE.CylinderGeometry(0.5, 3.4, 26, 6), dark, 0, 13, 0), this.mesh(new THREE.OctahedronGeometry(3), this.lit('#ffe9d6'), 0, 29, 0));
+    for (let k = 0; k < 4; k++) spire.add(this.mesh(new THREE.TorusGeometry(3.6 - k * 0.55, 0.16, 5, 16).rotateX(Math.PI / 2), red, 0, 6 + k * 5, 0));
+    this.cue(roof(spire), (sim) => sim.pick('asi') === 2);
+  }
+
+  /** The ground beside city hall shows who has the last word. Lanterns mark the new agreement. */
+  private council() {
+    const [x, z] = [49, 38];
+    const cream = this.solid('#fff8e8');
+    const bright = ['#ef5b3f', '#ffc145', '#2fb39c', '#4f9de0', '#f28482', '#7bb661'];
+    const vote = this.set(x, z, this.mesh(new THREE.CylinderGeometry(5.4, 5.6, 0.5, 18), cream, 0, 0.25, 0), this.mesh(new THREE.ConeGeometry(5, 2.2, 8), this.solid('#2f7fc1'), 0, 5.6, 0));
+    for (let k = 0; k < 8; k++) vote.add(this.mesh(new THREE.CylinderGeometry(0.16, 0.16, 4.2, 6), cream, Math.cos(k * 0.785) * 4.2, 2.4, Math.sin(k * 0.785) * 4.2));
+    for (let k = 0; k < 3; k++) vote.add(this.block(this.solid('#e4572e'), 0.9, 1.3, 0.7, -1.8 + k * 1.8, 0.5, 0));
+    this.cue(vote, (sim) => sim.pick('lastword') === 0);
+
+    const table = this.set(x, z,
+      this.mesh(new THREE.CylinderGeometry(6, 6.2, 0.4, 20), cream, 0, 0.2, 0),
+      this.mesh(new THREE.TorusGeometry(2.8, 0.4, 5, 20).rotateX(Math.PI / 2), this.solid('#a97f50'), 0, 1.3, 0),
+      this.mesh(new THREE.SphereGeometry(1, 12, 9), this.lit('#27d3bd'), 0, 2.8, 0));
+    for (let k = 0; k < 10; k++) table.add(this.block(this.solid(k % 3 ? bright[k % 6]! : '#e9f3f2'), 0.8, 1.1, 0.8, Math.cos(k * 0.628) * 4.4, 0.4, Math.sin(k * 0.628) * 4.4));
+    this.cue(table, (sim) => sim.pick('lastword') === 1);
+
+    const dark = this.solid('#1c1e23');
+    const obelisk = this.set(x, z, this.block(dark, 9, 1, 9, 0, 0, 0), this.mesh(new THREE.CylinderGeometry(1.1, 2.6, 24, 4), dark, 0, 13, 0), this.mesh(new THREE.SphereGeometry(1.7, 12, 9), this.lit('#ff3b2f'), 0, 26.5, 0));
+    this.cue(obelisk, (sim) => sim.pick('lastword') === 2);
+
+    const lanterns = new THREE.Group();
+    for (let k = 0; k < 12; k++) {
+      const a = (k / 12) * Math.PI * 2;
+      const [lx, lz] = [Math.cos(a) * 15, Math.sin(a) * 15];
+      lanterns.add(this.mesh(new THREE.CylinderGeometry(0.08, 0.1, 4, 5), this.solid('#8d6b49'), lx, 2, lz), this.mesh(new THREE.SphereGeometry(0.55, 8, 6), this.lit('#ffc145'), lx, 4.3, lz));
+    }
+    lanterns.position.set(SQUARE[0], 0, SQUARE[1]);
+    this.cue(lanterns, (sim) => sim.ledger.agreement === 'standing');
+  }
+
   /** The plot beside the factory shows who owns the robots. */
   private buildPlots(m: ReturnType<City['mats']>) {
     this.slab(m.pave, 14, 0.09, 26, 53, 0, -21);
+    const first = this.cues.length;
     const at = (g: THREE.Group) => {
+      const owner = this.cues.length - first;
       g.position.set(53, 0, -23);
-      this.plots.push(this.slot(g));
+      this.cue(g, (sim) => sim.ownership === owner);
     };
 
     const fund = new THREE.Group();
@@ -486,9 +679,9 @@ export class City {
   private street(m: ReturnType<City['mats']>) {
     const lamp = this.tone(['#efe2bd', '#fff3cf', '#fff3cf']);
     this.lampTone = lamp.userData.tone as number;
-    for (let k = 0; k < 20; k++) {
-      const x = -55 + (k % 10) * 12.2;
-      const z = k < 10 ? -7 : 7;
+    for (let k = 0; k < 36; k++) {
+      const x = -103 + (k % 18) * 12.6;
+      const z = k < 18 ? -7 : 7;
       this.add(new THREE.CylinderGeometry(0.09, 0.13, 5, 5), m.metal, x, 2.5, z);
       this.add(new THREE.SphereGeometry(0.34, 8, 6), lamp, x, 5.1, z);
     }
@@ -504,20 +697,46 @@ export class City {
         const s = this.mesh(new THREE.BoxGeometry(0.74, 0.3, 2.64), this.solid('#c23a2b'), x, 0.8, z);
         barrier.add(b, s);
       }
-      const post = this.mesh(new THREE.BoxGeometry(0.3, 5.5, 0.3), this.solid('#34373b'), x, 2.75, 7.4);
-      const cam = this.mesh(new THREE.BoxGeometry(0.6, 0.5, 1.1), this.solid('#1f2226'), x, 5.4, 6.8);
-      const eye = this.mesh(new THREE.SphereGeometry(0.16, 8, 6), this.lit('#ff3b2f'), x, 5.4, 6.2);
-      barrier.add(post, cam, eye);
     }
-    this.prop(barrier, 0.32, 0.1);
+    this.cue(barrier, (sim) => sim.pick('enforcement') === 2);
+
+    const dark = this.solid('#1f2226');
+    const cameras = new THREE.Group();
+    for (const x of [-92, -62, -34, -10, 10, 36, 60, 92]) for (const s of [-1, 1]) {
+      const eye = this.mesh(new THREE.SphereGeometry(0.22, 6, 5), this.lit('#ff3b2f'), x, 6.4, s * 6.2);
+      cameras.add(this.block(dark, 0.3, 6.4, 0.3, x, 0, s * 7.4), this.block(dark, 0.7, 0.6, 1.3, x, 6.1, s * 6.9), eye);
+    }
+    this.cue(cameras, (sim) => sim.pick('privacy') === 2);
+
+    const signs = new THREE.Group();
+    for (const x of [-57, -9, 9, 58]) {
+      signs.add(this.block(this.solid('#f4f1e8'), 0.16, 2.6, 0.16, x, 0, 7.6));
+      signs.add(this.mesh(new THREE.CylinderGeometry(0.7, 0.7, 0.12, 12).rotateX(Math.PI / 2), this.solid('#1f7fc4'), x, 3, 7.6));
+    }
+    this.cue(signs, (sim) => sim.pick('enforcement') === 0);
+
+    const posters = new THREE.Group();
+    const paper = this.solid('#f2e6cf');
+    for (const x of [-70, -44, -18, 34, 70]) {
+      posters.add(this.block(this.solid('#a3271b'), 3.2, 2.4, 0.16, x, 0.6, -7.8), this.block(paper, 2.2, 0.35, 0.2, x, 2.2, -7.74), this.block(paper, 1.6, 0.35, 0.2, x, 1.5, -7.74));
+    }
+    this.cue(posters, (sim) => sim.pick('mistake') === 2);
+
+    // Burning bins when nobody is safe.
+    const fires = new THREE.Group();
+    for (const [x, z] of [[-27, 8.2], [14, -8.4], [35, 9], [-68, -8.4], [82, 8.6]] as const) {
+      fires.add(this.mesh(new THREE.CylinderGeometry(0.7, 0.6, 1.3, 8), this.solid('#3a3431'), x, 0.65, z));
+      for (let k = 0; k < 3; k++) fires.add(this.mesh(new THREE.ConeGeometry(0.42 - k * 0.08, 1.5 + k * 0.4, 5), this.lit(['#ff5a1f', '#ff9a2f', '#ffd15c'][k]!), x + (k - 1) * 0.3, 1.9, z + (k % 2) * 0.2));
+    }
+    this.cue(fires, (sim) => 1 - smooth(22, 36, sim.scores[3]));
   }
 
   private backdrop(m: ReturnType<City['mats']>) {
     const rng = createRng(11);
     const mats = [m.wallC, m.flat, m.wallD, m.wallA];
-    for (let k = 0; k < 46; k++) {
-      const north = k < 24;
-      const x = -112 + (k % 24) * 9.8 + rng() * 3;
+    for (let k = 0; k < 60; k++) {
+      const north = k < 32;
+      const x = -156 + (k % 32) * 9.9 + rng() * 3;
       const h = 8 + rng() * (north ? 30 : 12);
       const z = north ? -62 - rng() * 26 : 66 + rng() * 22;
       if (Math.abs(x) < 9) continue;
@@ -575,11 +794,16 @@ export class City {
       put(x, z);
     }
     for (let k = 0; k < 9; k++) put(-54 + k * 5.4, 23 + rng() * 5);
-    for (let k = 0; k < 40; k++) put(-100 + rng() * 200, k % 2 ? -50 - rng() * 8 : 50 + rng() * 10);
-    for (const x of [56, 62]) put(x, 8.8);
+    for (let k = 0; k < 13; k++) {
+      const a = -0.55 + (k / 13) * Math.PI * 1.6;
+      put(PARK[0] + Math.cos(a) * 18, PARK[1] + Math.sin(a) * 17);
+    }
+    for (const x of [-96, -62]) for (const z of [-12, -24, -36]) put(x, z);
+    for (const x of [57, 69.5, 82.5, 96]) put(x, 26);
+    for (let k = 0; k < 50; k++) put(-140 + rng() * 280, k % 2 ? -50 - rng() * 8 : 50 + rng() * 10);
     const trunk = new THREE.InstancedMesh(this.tagged(new THREE.CylinderGeometry(0.16, 0.26, 2.4, 5, 1, true), this.solid('#6d5138')), paint({ colors: true }), spots.length);
     const crownGeo = mergeGeometries([
-      new THREE.IcosahedronGeometry(1.7, 1).translate(0, 0, 0),
+      new THREE.IcosahedronGeometry(1.8, 0),
       new THREE.IcosahedronGeometry(1.2, 0).translate(0.9, 0.7, 0.4),
       new THREE.IcosahedronGeometry(1.1, 0).translate(-0.8, 0.9, -0.3),
     ]);
@@ -618,9 +842,9 @@ export class City {
     const colors = ['#5f7d8c', '#a86d4a', '#7c8157', '#8b5a5f'];
     const geo = new THREE.ConeGeometry(1.75, 1.9, 4).rotateY(Math.PI / 4).translate(0, 0.95, 0).toNonIndexed();
     geo.computeVertexNormals();
-    this.tents = new THREE.InstancedMesh(geo, paint(), 24);
+    this.tents = new THREE.InstancedMesh(geo, paint(), TENTS);
     this.tents.frustumCulled = false;
-    for (let i = 0; i < 24; i++) {
+    for (let i = 0; i < TENTS; i++) {
       this.tents.setColorAt(i, new THREE.Color(colors[i % 4]!));
       this.tents.setMatrixAt(i, new THREE.Matrix4().makeScale(0, 0, 0));
       this.tentSize.push(0);
@@ -629,7 +853,7 @@ export class City {
   }
 
   private buildCars() {
-    const specs: ['x' | 'z', number, number][] = [['x', 1.9, 9], ['x', -1.9, -8], ['x', 1.9, 9], ['z', 1.9, -7], ['z', -1.9, 7.5]];
+    const specs: ['x' | 'z', number, number][] = [['x', 1.9, 9], ['x', -1.9, -8], ['x', 1.9, 9], ['z', 1.9, -7], ['z', -1.9, 7.5], ['x', -1.9, -8], ['x', 1.9, 9]];
     const body = this.tone(['#33373c', '#4f86a6', '#3fb8a8']);
     const g = new THREE.Group();
     g.add(this.mesh(new THREE.BoxGeometry(2, 1.5, 4.6), body, 0, 1.15, 0));
@@ -642,7 +866,7 @@ export class City {
     this.carMesh = new THREE.InstancedMesh(this.stamp(g), paint({ tones: true, colors: true }), specs.length);
     this.carMesh.frustumCulled = false;
     this.group.add(this.carMesh);
-    specs.forEach(([axis, lane, speed], i) => this.cars.push({ axis, lane, speed, now: speed, pos: -100 + i * 47 }));
+    specs.forEach(([axis, lane, speed], i) => this.cars.push({ axis, lane, speed, now: speed, pos: -140 + ((i * 47) % 280) }));
   }
 
   private buildDrones() {
@@ -658,7 +882,7 @@ export class City {
 
   // ---------- every frame ----------
 
-  update(t: number, dt: number, cityDt: number, hope: number, ownership: OptionIndex | null, tentSlots: ReadonlySet<number>, evening: number, walkers: { people: readonly Mover[]; robots: readonly Mover[] }) {
+  update(t: number, dt: number, cityDt: number, hope: number, sim: Sim, tentSlots: ReadonlySet<number>, evening: number) {
     const c0 = new THREE.Color();
     this.tinted.forEach(({ tones, glow }, i) => {
       mixTones(c0, tones, hope);
@@ -670,12 +894,11 @@ export class City {
 
     const ease = Math.min(1, dt * 1.6);
     const o = new THREE.Object3D();
-    this.plots.forEach((slot, i) => {
-      shared.grown.value[slot] = this.plotSize[i]! += ((ownership === i ? 1 : 0) - this.plotSize[i]!) * ease;
-    });
+    for (const c of this.cues) shared.grown.value[c.slot] = c.size += (c.on(sim) - c.size) * ease;
     this.tentSize.forEach((was, i) => {
       const s = (this.tentSize[i] = was + ((tentSlots.has(i) ? 1 : 0) - was) * ease * 1.5);
-      o.position.set(10 + (i % 8) * 3.4, 0, 38.4 + Math.floor(i / 8) * 4);
+      const [x, z] = tentSpot(i).door;
+      o.position.set(x, 0, z + 1.4);
       o.scale.setScalar(s < 0.02 ? 0 : s);
       o.updateMatrix();
       this.tents.setMatrixAt(i, o.matrix);
@@ -683,18 +906,19 @@ export class City {
     this.tents.instanceMatrix.needsUpdate = true;
     o.scale.setScalar(1);
 
+    const onTheRoad = [...sim.people, ...sim.robots].filter((w) => w.moving && (Math.abs(w.z) < 4.5 || Math.abs(w.x) < 4.5));
     this.cars.forEach((c, i) => {
       // Cars wait for anyone on the road ahead, and for the car in front.
       const ahead = (along: number, across: number, reach: number) => {
         const d = (along - c.pos) * Math.sign(c.speed);
         return d > 0.5 && d < reach && Math.abs(across - c.lane) < 2;
       };
-      const onRoad = (w: Mover) => w.moving && (c.axis === 'x' ? ahead(w.x, w.z, 5.5) : ahead(w.z, w.x, 5.5));
-      const blocked = walkers.people.some(onRoad) || walkers.robots.some(onRoad)
+      const inTheWay = (w: Mover) => (c.axis === 'x' ? ahead(w.x, w.z, 5.5) : ahead(w.z, w.x, 5.5));
+      const blocked = onTheRoad.some(inTheWay)
         || this.cars.some((o) => o !== c && o.axis === c.axis && ahead(o.pos, o.lane, 8));
       c.now += ((blocked ? 0 : c.speed) - c.now) * Math.min(1, cityDt * 5);
       c.pos += c.now * cityDt;
-      if (Math.abs(c.pos) > 110) c.pos = -Math.sign(c.speed) * 110;
+      if (Math.abs(c.pos) > 145) c.pos = -Math.sign(c.speed) * 145;
       const s = Math.sign(c.speed);
       if (c.axis === 'x') o.position.set(c.pos, 0, c.lane);
       else o.position.set(c.lane, 0, c.pos);
@@ -716,7 +940,7 @@ export class City {
     }
     this.smoke.instanceMatrix.needsUpdate = true;
 
-    this.droneSize += ((ownership === 2 && hope < 0.36 ? 1 : 0) - this.droneSize) * ease;
+    this.droneSize += ((sim.pick('enforcement') === 2 || sim.pick('privacy') === 2 ? 1 : 0) - this.droneSize) * ease;
     this.drones.visible = this.droneSize > 0.02;
     for (let i = 0; i < 4; i++) {
       const a = t * 0.35 + i * 1.6;

@@ -4,7 +4,7 @@ import { average, type Scores } from '../sim/decisions.ts';
 /** 0 = grim, 0.5 = today, 1 = hopeful. Drives every colour and prop in the city. */
 export function hopeOf(scores: Scores): number {
   const a = average(scores);
-  return Math.max(0, Math.min(1, a < 50 ? 0.5 * ((a - 37) / 13) : 0.5 + 0.5 * ((a - 50) / 11)));
+  return Math.max(0, Math.min(1, a < 50 ? 0.5 * ((a - 34) / 16) : 0.5 + 0.5 * ((a - 50) / 15)));
 }
 
 export type Tones = readonly [grim: string, today: string, hopeful: string];
